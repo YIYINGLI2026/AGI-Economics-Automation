@@ -18,7 +18,7 @@ TOPICS = {
     "Economic Institutions": r"economic institution|institutional economics|property rights|competition policy|market regulation",
     "Leisure and Tourism Demand": r"leisure|tourism demand|travel demand",
 }
-AI = r"artificial intelligence|\bai\b|\bagi\b|\baai\b|large language model|agentic ai|machine learning"
+AI = r"artificial intelligence|\bai\b|\bagi\b|\baai\b|\bllms?\b|large language model|agentic ai|machine learning"
 OPINION = r"^(editorial|foreword|commentary|comment on|book review|letter to the editor|news|speech|remarks|policy commentary|keynote)\b"
 RESEARCH = r"\b(model\w*|estimat\w*|evidence|experiment\w*|theor\w*|data|survey\w*|empiric\w*|analy[sz]\w*)\b"
 TECHNICAL = r"\b(clinical|patient|cancer|diagnos\w*|imaging|segmentation|detection|microgrid|robot navigation|benchmark\w*|fault prediction)\b"
@@ -119,6 +119,7 @@ def relevance_grade(title: str, abstract: str) -> str:
     direct_effect = (
         rf"\b{AI_TERM}\b.{{0,90}}\b{EFFECT}\b.{{0,85}}\b{CORE_OUTCOME}\b"
         rf"|\b{EFFECT}\s+(?:of|from)\s+.{{0,45}}{AI_TERM}\b.{{0,85}}\b{CORE_OUTCOME}\b"
+        rf"|\b{CORE_OUTCOME}\b.{{0,35}}\b{EFFECT}\s+(?:of|from)\s+.{{0,35}}{AI_TERM}\b"
         rf"|\b{CORE_OUTCOME}\b.{{0,55}}\b(?:due to|as a result of|in response to)\s+.{{0,35}}{AI_TERM}\b"
     )
     for sentence in re.split(r"(?<=[.!?;])\s+|\n", f"{title}\n{abstract}"):

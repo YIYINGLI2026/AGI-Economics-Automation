@@ -2,9 +2,13 @@ import hashlib
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
+from research.__main__ import discover
+from research.archive import Index
 from research.handoff import prepare
 from research.models import relevance_grade
 from research.sources import Candidate, SourceError
@@ -39,6 +43,7 @@ class HandoffTests(unittest.TestCase):
             (TITLE, "", "A"),
             ("Generative AI and Wages", "We estimate effects in linked employer data.", "A"),
             ("Work after automation", "We estimate how AI adoption affects employment and hourly wages.", "A"),
+            ("Labor Market Effects of LLMs", "We estimate effects in linked employer data.", "A"),
             ("Financial Fundamentals and Stock Prices of Chinese AI-Related Firms", "", "B"),
             ("Forecasting Wages Using Machine Learning", "", "B"),
             ("AI methods in local economic policy", "An overview of policy and innovation.", "B"),
@@ -48,3 +53,24 @@ class HandoffTests(unittest.TestCase):
         for title, abstract, expected in examples:
             with self.subTest(title=title):
                 self.assertEqual(relevance_grade(title, abstract), expected)
+
+    def test_discover_leaves_slots_empty_when_only_b_grade_qualifies(self):
+        http = FixtureHTTP()
+        candidate = Candidate(DOI)
+        paper = replace(verify(http, candidate), publication_date="2026-11-29",
+                        title="AI adoption in corporate finance",
+                        abstract="We estimate AI-related stock prices using market data and discuss productivity.")
+        self.assertEqual(relevance_grade(paper.title, paper.abstract), "B")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            index = Index(output / "index.json")
+            with (
+                patch("research.__main__.discovery_queries", return_value=[("Fixture", lambda: [candidate])]),
+                patch("research.__main__.verify", return_value=paper),
+            ):
+                self.assertEqual(discover(http, index, output / "pdf", date(2026, 11, 30),
+                                          3, "", output / "report.json"), 0)
+            report = json.loads((output / "report.json").read_text())
+            self.assertEqual(report["verified_relevance_grades"], {"A": 0, "B": 1, "C": 0})
+            self.assertEqual(report["accepted"], 0)
+            self.assertEqual(index.entries, {})
