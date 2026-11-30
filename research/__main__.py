@@ -1,16 +1,19 @@
 """Run a bounded scholarly search or verify one known DOI."""
 
 import argparse
+import json
 import logging
 import os
+from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .archive import Index, download, paper_key
-from .models import RECENT_WINDOWS, discovery_start, normalize_doi, topics_for
+from .models import RECENT_WINDOWS, discovery_start, economics_relevant, normalize_doi, topics_for
 from .sources import (
-    Candidate, NetworkError, PublicHTTP, SERIES_LISTS, SourceError,
+    Candidate, NetworkError, PublicHTTP, SERIES_LISTS, SourceError, is_landing, series_identity,
     crossref_search, openalex_search, publisher_list, verify,
 )
 
@@ -34,12 +37,18 @@ def acquire(http, index, directory, paper, today):
     if existing := index.duplicate(paper):
         LOGGER.info("Duplicate %s matches %s", key, existing)
         return "duplicate"
+    if not paper.pdf_url and paper.access_issue:
+        LOGGER.warning("Access blocked for %s: %s", key, paper.access_issue)
+        return "network_blocked"
     if not paper.pdf_url:
         index.record(paper, today, "not_available")
         LOGGER.info("No approved PDF URL for %s", key)
         return "not_available"
     try:
         digest, size = download(http, paper, directory)
+    except NetworkError as error:
+        LOGGER.warning("PDF access blocked for %s: %s", key, error)
+        return "network_blocked"
     except SourceError as error:
         index.record(paper, today, "download_failed")
         LOGGER.warning("Download failed for %s: %s", key, error)
@@ -47,96 +56,149 @@ def acquire(http, index, directory, paper, today):
     if existing := index.hash_owner(digest):
         index.record(paper, today, "duplicate_content", sha256=digest, duplicate_of=existing)
         LOGGER.info("Identical PDF %s already indexed by %s", key, existing)
-        return "duplicate"
+        return "duplicate_content"
     index.record(paper, today, "downloaded", sha256=digest, pdf_bytes=size)
     LOGGER.info("Downloaded %s | %s | %d bytes | SHA-256 %s", key, paper.title, size, digest)
     return "downloaded"
 
 
-def discover(http, index, directory, today, limit, api_key):
+def merge_candidate(previous, incoming):
+    if previous is None:
+        return incoming
+    links = (previous.url, incoming.url)
+    url = next((link for link in links if series_identity(link)),
+               next((link for link in links if is_landing(link)), ""))
+    return replace(
+        previous, url=url, citations=(incoming.citations if incoming.citations is not None else previous.citations),
+        title=previous.title or incoming.title,
+        abstract=incoming.abstract if len(incoming.abstract) > len(previous.abstract) else previous.abstract,
+        venue=previous.venue or incoming.venue,
+        pdf_urls=tuple(dict.fromkeys((*previous.pdf_urls, *incoming.pdf_urls))),
+    )
+
+
+def discovery_queries(http, start, today, tier, api_key):
+    for query in QUERY_TERMS:
+        yield "Crossref", lambda query=query: crossref_search(
+            http, query, start, today, formal_only=tier == 0
+        )
+        yield "OpenAlex", lambda query=query: openalex_search(
+            http, query, start, today, api_key, important=tier == 2
+        )
+    if tier == 1:
+        yield "Crossref", lambda: crossref_search(
+            http, "artificial intelligence economics", start, today, prefix="10.3386"
+        )
+        for url in SERIES_LISTS:
+            yield urlsplit(url).hostname, lambda url=url: publisher_list(http, url)
+
+
+def discover(http, index, directory, today, limit, api_key, report=None):
     disabled = set()
-    examined = set()
-    completed_queries = 0
-    downloaded = 0
-    duplicate_count = 0
+    candidates = {}
+    screened = {}
+    outcomes = defaultdict(set)
+    totals = defaultdict(int)
     windows = (today - RECENT_WINDOWS[0], today - RECENT_WINDOWS[1], discovery_start(today))
     for tier, start in enumerate(windows):
-        candidates = {}
-        for query in QUERY_TERMS:
-            providers = {
-                "Crossref": lambda: crossref_search(http, query, start, today, formal_only=tier == 0),
-                "OpenAlex": lambda: openalex_search(http, query, start, today, api_key, important=tier == 2),
-            }
-            for name, search in providers.items():
-                if name in disabled:
-                    continue
-                try:
-                    batch = search()
-                except (SourceError, KeyError, TypeError) as error:
-                    LOGGER.warning("%s discovery unavailable: %s", name, error)
-                    disabled.add(name)
-                    continue
-                completed_queries += 1
-                for candidate in batch:
-                    key = candidate.doi or candidate.url
-                    previous = candidates.get(key)
-                    if previous is None or (candidate.citations, bool(candidate.url)) > (
-                        previous.citations, bool(previous.url)
-                    ):
-                        candidates[key] = candidate
-        if tier == 1:
-            if "Crossref" not in disabled:
-                try:
-                    batch = crossref_search(http, "artificial intelligence economics", start, today,
-                                            prefix="10.3386")
-                except (SourceError, KeyError, TypeError) as error:
-                    LOGGER.warning("NBER DOI discovery unavailable: %s", error)
-                else:
-                    completed_queries += 1
-                    for candidate in batch:
-                        candidates.setdefault(candidate.doi, candidate)
-            for url in SERIES_LISTS:
-                try:
-                    batch = publisher_list(http, url)
-                except (SourceError, ValueError) as error:
-                    LOGGER.warning("%s discovery unavailable: %s", urlsplit(url).hostname, error)
-                    continue
-                completed_queries += 1
-                for candidate in batch:
-                    candidates.setdefault(candidate.url, candidate)
-        LOGGER.info("Tier %d: %d discovery candidates", tier + 1, len(candidates))
-        ranked = sorted(candidates.values(), key=lambda candidate: -candidate.citations)
+        keys = set()
+        for name, search in discovery_queries(http, start, today, tier, api_key):
+            if name in disabled:
+                continue
+            try:
+                batch = search()
+            except (SourceError, KeyError, TypeError, ValueError) as error:
+                LOGGER.warning("%s discovery unavailable: %s", name, error)
+                disabled.add(name)
+                continue
+            totals["successful_queries"] += 1
+            totals["total_candidates"] += len(batch)
+            for candidate in batch:
+                key = candidate.key
+                keys.add(key)
+                candidates[key] = merge_candidate(candidates.get(key), candidate)
+        LOGGER.info("Tier %d: %d distinct discovery candidates", tier + 1, len(keys))
+        ranked = sorted(keys, key=lambda key: (
+            candidates[key].preferred_source(), candidates[key].citations or 0,
+            bool(candidates[key].abstract), key,
+        ), reverse=True)
         shortlist = []
         verification_attempts = 0
-        for candidate in ranked:
-            if verification_attempts >= 50:
-                break
-            key = candidate.doi or candidate.url
-            if key in examined or (tier == 2 and candidate.citations < 20):
+        for key in ranked:
+            if key in outcomes["considered_for_download"]:
                 continue
-            verification_attempts += 1
-            try:
-                paper = verify(http, candidate)
-            except (SourceError, KeyError, ValueError, TypeError) as error:
-                LOGGER.info("Candidate not verified (%s): %s", candidate.doi or "publisher page", error)
+            candidate = candidates[key]
+            previous, paper = screened.get(key, (None, None))
+            if previous != candidate:
+                if verification_attempts >= 50:
+                    continue
+                for metric in ("network_blocked", "academic_rejections", "relevance_passed", "verified"):
+                    outcomes[metric].discard(key)
+                screened[key] = candidate, None
+                if candidate.title and candidate.abstract:
+                    if not economics_relevant(candidate.title, candidate.abstract):
+                        outcomes["academic_rejections"].add(key)
+                        continue
+                    outcomes["relevance_passed"].add(key)
+                verification_attempts += 1
+                try:
+                    paper = verify(http, candidate)
+                except NetworkError as error:
+                    outcomes["network_blocked"].add(key)
+                    LOGGER.info("Candidate access blocked (%s): %s", key, error)
+                    continue
+                except (SourceError, KeyError, ValueError, TypeError) as error:
+                    outcomes["academic_rejections"].add(key)
+                    LOGGER.info("Candidate metadata rejected (%s): %s", key, error)
+                    continue
+                outcomes["verified"].add(key)
+                if not economics_relevant(paper.title, paper.abstract):
+                    outcomes["relevance_passed"].discard(key)
+                    outcomes["academic_rejections"].add(key)
+                    continue
+                outcomes["relevance_passed"].add(key)
+                screened[key] = candidate, paper
+            if paper is None:
                 continue
             rank = paper.rank(today)
-            if rank is not None and rank <= tier:
-                examined.add(key)
-                shortlist.append(paper)
-        shortlist.sort(key=lambda paper: (paper.kind == "journal_article", paper.publication_date,
-                                          len(topics_for(paper.title, paper.abstract))), reverse=True)
-        for paper in shortlist:
-            result = acquire(http, index, directory, paper, today)
-            downloaded += result == "downloaded"
-            duplicate_count += result == "duplicate"
-            if downloaded >= limit:
+            if rank is None:
+                outcomes["academic_rejections"].add(key)
+            elif rank <= tier:
+                shortlist.append((key, paper, rank))
+        shortlist.sort(key=lambda value: (
+            -value[2], value[1].kind == "journal_article", value[1].reputable_source(),
+            value[1].publication_date, len(topics_for(value[1].title, value[1].abstract)),
+        ), reverse=True)
+        for key, paper, _ in shortlist:
+            status = acquire(http, index, directory, paper, today)
+            outcomes["considered_for_download"].add(key)
+            if status in {"downloaded", "duplicate_content"}:
+                outcomes["pdf_downloads"].add(key)
+            if status in {"duplicate", "duplicate_content"}:
+                outcomes["duplicates"].add(key)
+            if status == "downloaded":
+                outcomes["accepted"].add(key)
+            if status in {"network_blocked", "not_available", "download_failed"}:
+                outcomes[status].add(key)
+            if len(outcomes["accepted"]) >= limit:
                 break
-        if downloaded >= limit:
+        if len(outcomes["accepted"]) >= limit:
             break
-    LOGGER.info("Summary: %d successful queries, %d new PDFs, %d duplicates",
-                completed_queries, downloaded, duplicate_count)
-    return 0 if completed_queries else 1
+    summary = {
+        "successful_queries": totals["successful_queries"],
+        "total_candidates": totals["total_candidates"],
+        "unique_candidates": len(candidates),
+        **{key: len(outcomes[key]) for key in (
+            "relevance_passed", "verified", "academic_rejections", "network_blocked",
+            "pdf_downloads", "duplicates", "accepted", "not_available", "download_failed",
+        )},
+        "not_evaluated": len(candidates) - len(screened),
+    }
+    if report is not None:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    LOGGER.info("Discover summary: %s", json.dumps(summary, sort_keys=True))
+    return 0 if totals["successful_queries"] else 1
 
 
 def main(argv=None):
@@ -145,6 +207,7 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, choices=range(1, 4), default=3)
     parser.add_argument("--index", type=Path, default=Path("research-data/index.json"))
     parser.add_argument("--pdf-dir", type=Path, default=Path("research-data/pdf"))
+    parser.add_argument("--report", type=Path, help="Write Discover counts as JSON")
     parser.add_argument("--allow-host", action="append", default=[], help="Additional approved publisher host")
     args = parser.parse_args(argv)
     if args.doi == "":
@@ -162,8 +225,9 @@ def main(argv=None):
                 return 0
             paper = verify(http, Candidate(doi=args.doi))
             result = acquire(http, index, args.pdf_dir, paper, today)
-            return 0 if result in {"downloaded", "duplicate"} else 1
-        return discover(http, index, args.pdf_dir, today, args.limit, os.getenv("OPENALEX_API_KEY", ""))
+            return 0 if result in {"downloaded", "duplicate", "duplicate_content"} else 1
+        return discover(http, index, args.pdf_dir, today, args.limit,
+                        os.getenv("OPENALEX_API_KEY", ""), args.report)
     except (SourceError, OSError, KeyError, TypeError, ValueError) as error:
         if isinstance(error, NetworkError):
             LOGGER.error("Network unavailable: %s", error)

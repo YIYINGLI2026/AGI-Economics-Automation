@@ -16,7 +16,7 @@ from research.archive import Index, PdfError, download
 from research.models import normalize_doi, topics_for
 from research.notebooklm import PENDING_INTEGRATION
 from research.sources import (
-    CASES, DEFAULT_HOSTS, Candidate, NetworkError, SourceError, check_url,
+    CASES, DEFAULT_HOSTS, Candidate, NetworkError, NotFound, SourceError, check_url,
     crossref_search, openalex_search, publisher_list, verify,
 )
 
@@ -130,7 +130,9 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(entry["title"], TITLE)
         self.assertEqual(entry["authors"], ["Daron Acemoglu"])
         self.assertEqual(entry["publication_date"], "2024-05-13")
-        self.assertEqual(entry["journal"], "NBER Working Paper Series")
+        self.assertEqual(entry["journal"], "")
+        self.assertEqual(entry["series"], "NBER Working Paper Series")
+        self.assertIsNone(entry["citations"])
         self.assertEqual(entry["kind"], "working_paper")
         self.assertEqual(entry["official_url"], PAGE)
         self.assertEqual(entry["pdf_url"], PDF)
@@ -204,7 +206,7 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(index.duplicate(alias), f"doi:{DOI}")
         formal = replace(paper, doi="10.1234/formal", kind="journal_article", related_dois=[DOI])
         self.assertIsNone(index.duplicate(formal))
-        self.assertEqual(acquire(self.http, index, directory, formal, TODAY), "duplicate")
+        self.assertEqual(acquire(self.http, index, directory, formal, TODAY), "duplicate_content")
         self.assertEqual(len(list(directory.glob("*.pdf"))), 1)
         record = Index(index.path).entries["doi:10.1234/formal"]
         self.assertEqual(record["download_status"], "duplicate_content")
@@ -221,7 +223,7 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(check_url(PDF, DEFAULT_HOSTS), "www.nber.org")
         self.http.pdf_effective = "https://www.aeaweb.org/article.pdf"
         paper = verify(self.http, Candidate(doi=DOI))
-        with self.assertRaisesRegex(PdfError, "away from the verified publisher"):
+        with self.assertRaisesRegex(NetworkError, "away from the verified publisher"):
             download(self.http, paper, self.root / "pdf")
 
     def test_public_index_urls_strip_query_credentials(self):
@@ -237,7 +239,8 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(replace(formal, kind="working_paper").rank(TODAY), 1)
         self.assertEqual(replace(formal, publication_date="2026-11-02").rank(TODAY), 1)
         self.assertEqual(replace(paper, citations=30).rank(TODAY), 2)
-        self.assertIsNone(paper.rank(TODAY))
+        self.assertEqual(paper.rank(TODAY), 2)
+        self.assertIsNone(replace(paper, publisher_id="").rank(TODAY))
         self.assertIsNone(replace(formal, title="Editorial: AI prices").rank(TODAY))
         self.assertIsNone(replace(formal, abstract="A personal view.").rank(TODAY))
         self.assertEqual(topics_for("Tourism demand", "accommodation prices"), [])
@@ -245,12 +248,94 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(normalize_doi(f"HTTPS://DOI.ORG/{DOI.upper()}"), DOI)
 
     def test_network_block_is_failure_not_empty_success(self):
-        with patch.object(self.http, "json", side_effect=NetworkError("api.crossref.org: denied")):
+        with (
+            patch.object(self.http, "json", side_effect=NetworkError("api.crossref.org: denied")),
+            patch.object(self.http, "read", side_effect=NetworkError("www.nber.org: HTTP 403")),
+        ):
             with patch("research.__main__.PublicHTTP", return_value=self.http):
                 with self.assertLogs("research", "ERROR") as logs:
                     self.assertEqual(main(["--doi", DOI, "--index", str(self.root / "index.json")]), 1)
         self.assertIn("Network unavailable", "\n".join(logs.output))
         self.assertFalse((self.root / "index.json").exists())
+
+    def test_crossref_primary_location_without_doi_redirect(self):
+        doi = "10.1234/ai"
+        venue = "Journal of Political Economy"
+        landing = "https://www.journals.uchicago.edu/doi/abs/10.1234/ai"
+        self.http.link = landing
+        self.http.doi = doi
+        self.http.date = [[2026, 11, 23]]
+        original_json = self.http.json
+
+        def metadata(url):
+            result = original_json(url)["message"]
+            result.update(DOI=doi, type="journal-article", **{"container-title": [venue]})
+            result["resource"] = {"primary": {"URL": landing}}
+            return {"message": result}
+
+        with patch.object(self.http, "json", side_effect=metadata):
+            paper = verify(self.http, Candidate(doi))
+        self.assertEqual(paper.official_url, landing)
+        self.assertEqual(paper.journal, venue)
+        self.assertFalse(any("://doi.org/" in url for url in self.http.calls))
+
+    def test_datacite_after_confirmed_crossref_miss(self):
+        doi = "10.5281/zenodo.123"
+        landing = "https://zenodo.org/records/123"
+        pdf = landing + "/files/paper.pdf"
+        response = {"data": {"attributes": {
+            "doi": doi, "url": landing, "publicationYear": 2026,
+            "titles": [{"title": TITLE}], "creators": [{"name": "Acemoglu, Daron"}],
+            "types": {"resourceTypeGeneral": "Text", "resourceType": "Working Paper"},
+            "container": {"title": "Economic Research Working Papers"},
+            "contentUrl": [pdf],
+        }}}
+        with (
+            patch.object(self.http, "json", side_effect=[NotFound("Crossref: 404"), response]) as json_call,
+            patch.object(self.http, "read", side_effect=NetworkError("zenodo.org: HTTP 403")),
+        ):
+            paper = verify(self.http, Candidate(doi, citations=0))
+        self.assertIn("api.datacite.org", json_call.call_args.args[0])
+        self.assertEqual((paper.kind, paper.series, paper.pdf_url, paper.citations),
+                         ("working_paper", "Economic Research Working Papers", pdf, 0))
+
+    def test_institutional_metadata_survives_registry_access_denial(self):
+        with patch.object(self.http, "json", side_effect=NetworkError("Crossref: HTTP 403")) as registry:
+            paper = verify(self.http, Candidate(DOI))
+        registry.assert_called_once()
+        self.assertEqual(paper.evidence, [PAGE])
+        self.assertEqual(paper.series, "NBER Working Paper Series")
+        self.assertIsNone(paper.citations)
+        self.assertEqual(paper.pdf_url, PDF)
+
+    def test_discover_report_separates_academic_rejection_and_access_denial(self):
+        irrelevant = Candidate("10.1234/clinical", title="AI for cancer detection",
+                               abstract="We estimate screening model productivity.")
+        blocked = Candidate("10.1234/blocked", title="AI and wages",
+                            abstract="We estimate the effect of artificial intelligence on wages.")
+        relevant = Candidate(DOI)
+        paper = replace(verify(self.http, relevant), publication_date="2026-11-29")
+        report_path = self.root / "diagnostics.json"
+        index = Index(self.root / "index.json")
+
+        def metadata(client, candidate):
+            if candidate == blocked:
+                raise NetworkError("Publisher: HTTP 403")
+            self.assertEqual(candidate, relevant)
+            return paper
+
+        queries = [("Fixture", lambda: [irrelevant, blocked, relevant, relevant])]
+        with (
+            patch("research.__main__.discovery_queries", return_value=queries),
+            patch("research.__main__.verify", side_effect=metadata),
+        ):
+            self.assertEqual(discover(self.http, index, self.root / "pdf", TODAY, 1, "", report_path), 0)
+        counts = json.loads(report_path.read_text())
+        self.assertGreater(counts["total_candidates"], counts["unique_candidates"])
+        for key, expected in {"unique_candidates": 3, "relevance_passed": 2, "verified": 1,
+                              "network_blocked": 1, "academic_rejections": 1, "accepted": 1,
+                              "duplicates": 0, "pdf_downloads": 1}.items():
+            self.assertEqual(counts[key], expected, key)
 
 
 if __name__ == "__main__":

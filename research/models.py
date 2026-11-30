@@ -7,20 +7,31 @@ from datetime import date, timedelta
 from html import unescape
 
 TOPICS = {
-    "AGI, AI and Agentic AI Economics": r"\b(econom\w*|market\w*|firm\w*)\b",
-    "Production Functions and General Equilibrium": r"production function|general equilibrium",
-    "Labour Displacement and Complementarity": r"displacement|complementarit|automation|substitution",
+    "AGI, AI and Agentic AI Economics": r"\beconom\w*\b|macroeconom|market structure|firm behavior",
+    "Production Functions and General Equilibrium": r"production function|general equilibrium|production technolog|factor demand",
+    "Labour Displacement and Complementarity": r"(?:labou?r|worker|job) displacement|complementarit|task automation|labou?r substitution",
     "Wages, Employment and Working Hours": r"\bwage|employment|working hours|labou?r market",
     "Income and Wealth Distribution": r"inequality|income distribution|wealth distribution",
     "Capital and AI Ownership": r"capital ownership|ai ownership|capital share|capital accumulation",
     "Economic Growth and Productivity": r"economic growth|productivity|macroeconom",
-    "Taxation, Redistribution and UBI": r"taxation|redistribution|basic income|\bubi\b",
-    "Economic Institutions": r"institution|governance|regulation",
+    "Taxation, Redistribution and UBI": r"taxation|redistribution|basic income|\bubi\b|social welfare|welfare effects",
+    "Economic Institutions": r"economic institution|institutional economics|property rights|competition policy|market regulation",
     "Leisure and Tourism Demand": r"leisure|tourism demand|travel demand",
 }
 AI = r"artificial intelligence|\bai\b|\bagi\b|\baai\b|large language model|agentic ai|machine learning"
 OPINION = r"^(editorial|foreword|commentary|comment on|book review|letter to the editor|news)\b"
 RESEARCH = r"\b(model\w*|estimat\w*|evidence|experiment\w*|theor\w*|data|survey\w*|empiric\w*|analy[sz]\w*)\b"
+TECHNICAL = r"\b(clinical|patient|cancer|diagnos\w*|imaging|segmentation|detection|microgrid|robot navigation|benchmark\w*|fault prediction)\b"
+ECON_JOURNALS = {
+    "american economic review", "the american economic review", "aer insights",
+    "the quarterly journal of economics", "quarterly journal of economics",
+    "econometrica", "journal of political economy", "the review of economic studies",
+    "review of economic studies", "the review of economics and statistics",
+    "review of economics and statistics", "journal of labor economics",
+    "journal of economic growth", "journal of monetary economics", "labour economics",
+    "journal of public economics", "journal of development economics", "economic journal",
+    "the economic journal",
+}
 
 
 def plain(value: str) -> str:
@@ -57,6 +68,23 @@ def topics_for(title: str, abstract: str) -> list[str]:
     return [topic for topic, pattern in TOPICS.items() if re.search(pattern, text)]
 
 
+def economics_venue(venue: str) -> bool:
+    name = canonical(venue)
+    return name in ECON_JOURNALS or name.startswith("american economic journal ")
+
+
+def economics_relevant(title: str, abstract: str) -> bool:
+    topics = topics_for(title, abstract)
+    if not topics:
+        return False
+    if re.search(TECHNICAL, canonical(title)):
+        return bool(topics_for(title, "") and re.search(
+            r"\bwages?\b|employment|labou?r market|economic welfare|economic growth|income distribution",
+            canonical(title),
+        ))
+    return True
+
+
 @dataclass
 class Paper:
     title: str
@@ -71,14 +99,26 @@ class Paper:
     related_dois: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
     publisher_id: str = ""
-    citations: int = 0
+    citations: int | None = None
+    series: str = ""
+    access_issue: str = ""
+
+    def research_eligible(self) -> bool:
+        return bool(
+            self.authors and economics_relevant(self.title, self.abstract)
+            and not re.search(OPINION, canonical(self.title))
+            and re.search(RESEARCH, canonical(self.abstract))
+        )
+
+    def reputable_source(self) -> bool:
+        return economics_venue(self.journal) or self.publisher_id.startswith(
+            ("NBER:", "CEPR:", "IZA:", "FED:", "NYFED:")
+        )
 
     def rank(self, today: date) -> int | None:
         if self.kind not in {"journal_article", "working_paper", "preprint"}:
             return None
-        if not self.authors or not topics_for(self.title, self.abstract):
-            return None
-        if re.search(OPINION, canonical(self.title)) or not re.search(RESEARCH, canonical(self.abstract)):
+        if not self.research_eligible():
             return None
         try:
             parts = self.publication_date.split("-")
@@ -90,13 +130,16 @@ class Paper:
             return 0
         if 0 <= age <= 30:
             return 1
-        if discovery_start(today) <= earliest <= today and self.citations >= 20:
+        if discovery_start(today) <= earliest <= today and (
+            self.reputable_source() or (self.citations is not None and self.citations >= 20)
+        ):
             return 2
         return None
 
     def index_entry(self, retrieval_date: date) -> dict:
         entry = asdict(self)
         del entry["abstract"]
+        del entry["access_issue"]
         entry["research_topics"] = topics_for(self.title, self.abstract)
         entry["retrieval_date"] = retrieval_date.isoformat()
         return entry

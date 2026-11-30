@@ -3,15 +3,17 @@
 import json
 import re
 from dataclasses import dataclass
+from http.client import HTTPException
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .models import Paper, canonical, date_parts, normalize_doi, plain
+from .models import Paper, canonical, date_parts, economics_venue, normalize_doi, plain
 
 CROSSREF = "https://api.crossref.org/works"
 OPENALEX = "https://api.openalex.org/works"
+DATACITE = "https://api.datacite.org/dois"
 CASES = {
     "10.3386/w32487": (
         "https://www.nber.org/papers/w32487",
@@ -22,21 +24,31 @@ SERIES = {
     "nber.org": ("NBER", r"/papers/(w\d+)(?:/|$)"),
     "cepr.org": ("CEPR", r"/publications/dp(\d+)(?:/|$)"),
     "iza.org": ("IZA", r"/publications/dp/(\d+)(?:/|$)"),
+    "federalreserve.gov": ("FED", r"/econres/feds/([^/]+)\.htm$"),
+    "newyorkfed.org": ("NYFED", r"/research/staff_reports/(sr\d+)(?:\.html|/|$)"),
+    "econstor.eu": ("ECONSTOR", r"/handle/10419/(\d+)(?:/|$)"),
 }
 SERIES_LISTS = (
     "https://cepr.org/publications/discussion-papers",
     "https://www.iza.org/publications/dps",
 )
 DEFAULT_HOSTS = {
-    "api.crossref.org", "api.openalex.org", "doi.org",
+    "api.crossref.org", "api.openalex.org", "api.datacite.org", "doi.org",
     "www.nber.org", "nber.org", "cepr.org", "www.cepr.org",
     "www.iza.org", "iza.org", "docs.iza.org", "ftp.iza.org",
     "www.aeaweb.org", "academic.oup.com", "www.cambridge.org",
     "www.sciencedirect.com", "link.springer.com", "www.nature.com",
     "onlinelibrary.wiley.com", "www.tandfonline.com", "www.journals.uchicago.edu",
-    "direct.mit.edu",
+    "direct.mit.edu", "journals.uchicago.edu", "www.federalreserve.gov",
+    "www.newyorkfed.org", "www.econstor.eu", "econstor.eu", "zenodo.org",
+    "osf.io",
 }
-CATALOG_HOSTS = {"api.crossref.org", "api.openalex.org", "doi.org"}
+CATALOG_HOSTS = {"api.crossref.org", "api.openalex.org", "api.datacite.org", "doi.org", "dx.doi.org"}
+SERIES_NAMES = {
+    "NBER": "NBER Working Paper Series", "CEPR": "CEPR Discussion Papers",
+    "IZA": "IZA Discussion Papers", "FED": "Finance and Economics Discussion Series",
+    "NYFED": "Federal Reserve Bank of New York Staff Reports",
+}
 
 
 class SourceError(Exception):
@@ -45,6 +57,14 @@ class SourceError(Exception):
 
 class NetworkError(SourceError):
     """Connectivity, HTTP rejection or policy denial."""
+
+
+class NotFound(SourceError):
+    """A successful connection returned HTTP 404 for this specific resource."""
+
+
+class AcademicError(SourceError):
+    """Verified metadata is incomplete, conflicting or out of scope."""
 
 
 class Redirects(HTTPRedirectHandler):
@@ -97,6 +117,8 @@ class PublicHTTP:
             return self.opener.open(Request(url, headers={"User-Agent": "AGI-Economics-Automation/0.1"}), timeout=20)
         except HTTPError as error:
             error.close()
+            if error.code == 404:
+                raise NotFound(f"{host}: HTTP 404") from None
             if error.code == 429:
                 self.unavailable.add(host)
             raise NetworkError(f"{host}: HTTP {error.code}") from None
@@ -109,7 +131,7 @@ class PublicHTTP:
             with self.open(url) as response:
                 data = response.read(limit + 1)
                 effective = response.geturl()
-        except (TimeoutError, OSError):
+        except (OSError, HTTPException):
             raise NetworkError(f"{urlsplit(url).hostname}: incomplete response") from None
         if len(data) > limit:
             raise SourceError("Response exceeds size limit")
@@ -154,7 +176,18 @@ class CitationPage(HTMLParser):
 class Candidate:
     doi: str = ""
     url: str = ""
-    citations: int = 0
+    citations: int | None = None
+    title: str = ""
+    abstract: str = ""
+    venue: str = ""
+    pdf_urls: tuple[str, ...] = ()
+
+    @property
+    def key(self):
+        return self.doi or series_identity(self.url) or public_reference(self.url)
+
+    def preferred_source(self):
+        return bool(series_identity(self.url)) or economics_venue(self.venue)
 
 
 def series_identity(url: str) -> str:
@@ -179,7 +212,9 @@ def crossref_search(http, topic, start, end, *, formal_only=False, prefix=None):
         filters.append(f"prefix:{prefix}")
     params = {"query.bibliographic": topic, "filter": ",".join(filters), "rows": 8}
     records = http.json(f"{CROSSREF}?{urlencode(params)}")["message"]["items"]
-    return [Candidate(doi=doi, url=record.get("URL", ""))
+    return [Candidate(doi, crossref_landing(record), title=next(iter(record.get("title") or []), ""),
+                      abstract=plain(record.get("abstract") or ""),
+                      venue=next(iter(record.get("container-title") or []), ""))
             for record in records if (doi := normalize_doi(record.get("DOI", "")))]
 
 
@@ -188,7 +223,7 @@ def openalex_search(http, topic, start, end, api_key, *, important=False):
         "search": topic,
         "filter": f"from_publication_date:{start},to_publication_date:{end}",
         "per-page": 8,
-        "select": "doi,cited_by_count,primary_location,locations",
+        "select": "doi,cited_by_count,primary_location,locations,display_name,abstract_inverted_index",
     }
     if api_key:
         params["api_key"] = api_key
@@ -198,11 +233,21 @@ def openalex_search(http, topic, start, end, api_key, *, important=False):
     candidates = []
     for record in records:
         doi = normalize_doi(record.get("doi") or "")
-        locations = [record.get("primary_location") or {}, *(record.get("locations") or [])]
+        primary = record.get("primary_location") or {}
+        locations = [primary, *(record.get("locations") or [])]
         location = next((item["landing_page_url"] for item in locations
                          if series_identity(item.get("landing_page_url") or "")), "")
+        landing = location or primary.get("landing_page_url") or ""
         if doi or location:
-            candidates.append(Candidate(doi, location, record.get("cited_by_count") or 0))
+            tokens = record.get("abstract_inverted_index") or {}
+            abstract = " ".join(word for _, word in sorted(
+                (position, word) for word, positions in tokens.items() for position in positions
+            ))
+            venue = (primary.get("source") or {}).get("display_name") or ""
+            candidates.append(Candidate(doi, landing, record.get("cited_by_count"),
+                                        record.get("display_name") or "", abstract, venue,
+                                        tuple(item["pdf_url"] for item in locations
+                                              if item.get("pdf_url") and item.get("is_oa"))))
     return candidates
 
 
@@ -213,10 +258,20 @@ def publisher_list(http, url):
     return [Candidate(url=link) for link in links if series_identity(link)][:20]
 
 
+def is_landing(url):
+    parsed = urlsplit(url or "")
+    return parsed.scheme == "https" and parsed.hostname and parsed.hostname not in CATALOG_HOSTS
+
+
+def crossref_landing(record):
+    primary = ((record.get("resource") or {}).get("primary") or {}).get("URL")
+    return next((url for url in (primary, record.get("URL")) if is_landing(url)), "")
+
+
 def crossref_paper(http, doi):
     record = http.json(f"{CROSSREF}/{quote(doi, safe='/')}")["message"]
     if normalize_doi(record.get("DOI", "")) != doi:
-        raise SourceError("Crossref returned a different DOI")
+        raise AcademicError("Crossref returned a different DOI")
     title = plain(next(iter(record.get("title") or []), ""))
     authors = [" ".join(filter(None, (author.get("given"), author.get("family"))))
                for author in record.get("author") or []]
@@ -231,7 +286,7 @@ def crossref_paper(http, doi):
         kind = "other"
     dates = [date_parts(record, key) for key in ("published-online", "published-print")]
     published = min(filter(None, dates), default=date_parts(record, "published", "issued"))
-    journal = next(iter(record.get("container-title") or []), "")
+    container = next(iter(record.get("container-title") or []), "")
     relationships = {"is-preprint-of", "has-preprint", "is-version-of", "has-version",
                      "is-manuscript-of", "is-identical-to"}
     related = sorted({normalized for name, records in (record.get("relation") or {}).items()
@@ -241,13 +296,59 @@ def crossref_paper(http, doi):
     pdfs = [link["URL"] for link in record.get("link") or [] if link.get("URL")
             and link.get("content-type") == "application/pdf"]
     return Paper(
-        title, authors, published, journal, doi, doi_url(doi), "", kind,
+        title, authors, published, container if kind == "journal_article" else "", doi,
+        crossref_landing(record) or doi_url(doi), "", kind,
         abstract, related, [f"{CROSSREF}/{quote(doi, safe='/')}"],
+        series=container if kind == "working_paper" else "",
     ), pdfs
 
 
+def datacite_paper(http, doi):
+    url = f"{DATACITE}/{quote(doi, safe='/')}"
+    record = http.json(url)["data"]["attributes"]
+    if normalize_doi(record.get("doi") or "") != doi:
+        raise AcademicError("DataCite returned a different DOI")
+    title = plain(next((item["title"] for item in record.get("titles") or []
+                        if item.get("title") and not item.get("titleType")), ""))
+    authors = [creator.get("name") or " ".join(filter(None, (creator.get("givenName"),
+               creator.get("familyName")))) for creator in record.get("creators") or []]
+    dates = [item.get("date") or "" for item in record.get("dates") or []
+             if item.get("dateType") in {"Issued", "Published"}]
+    published = next((value for value in dates if re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", value)),
+                     str(record.get("publicationYear") or ""))
+    types = record.get("types") or {}
+    resource_type = canonical(types.get("resourceType") or "")
+    general = types.get("resourceTypeGeneral")
+    kind = {"JournalArticle": "journal_article", "Preprint": "preprint"}.get(general, "other")
+    if "working paper" in resource_type or "discussion paper" in resource_type:
+        kind = "working_paper"
+    elif "preprint" in resource_type:
+        kind = "preprint"
+    container = record.get("container") or {}
+    venue = container.get("title") or ""
+    relation_types = {"IsPreprintOf", "HasPreprint", "IsVersionOf", "HasVersion", "IsIdenticalTo"}
+    related = sorted({value for item in record.get("relatedIdentifiers") or []
+                      if item.get("relationType") in relation_types
+                      and (value := normalize_doi(item.get("relatedIdentifier") or "")) and value != doi})
+    abstract = plain(next((item.get("description") or "" for item in record.get("descriptions") or []
+                           if item.get("descriptionType") == "Abstract"), ""))
+    return Paper(title, [author for author in authors if author], published,
+                 venue if kind == "journal_article" else "", doi, record.get("url") or doi_url(doi),
+                 "", kind, abstract, related, [url], series=venue if kind == "working_paper" else ""), (
+        record.get("contentUrl") or []
+    )
+
+
+def registered_paper(http, doi):
+    try:
+        return crossref_paper(http, doi)
+    except NotFound:
+        return datacite_paper(http, doi)
+
+
 def page_date(page):
-    value = page.first("citation_publication_date", "citation_date", "dc.date")
+    value = page.first("citation_publication_date", "citation_date", "dc.date",
+                       "dc.date.issued", "dcterms.issued")
     match = re.match(r"^(\d{4})(?:[-/](\d{1,2})(?:[-/](\d{1,2}))?)?", value)
     if not match:
         return ""
@@ -272,85 +373,133 @@ def same_author(left, right):
     return a == b or (min(len(a), len(b)) == 1 and a[0] == b[0])
 
 
+def publisher_hosts(url):
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    hosts = {host, f"www.{host}"} if host else set()
+    if host == "iza.org":
+        hosts.update(("docs.iza.org", "ftp.iza.org"))
+    return hosts
+
+
+def publisher_paper(page, official, doi, publisher_id):
+    label = publisher_id.split(":")[0]
+    series = SERIES_NAMES.get(label, "")
+    kind = "working_paper" if series else "other"
+    if label == "ECONSTOR":
+        type_value = canonical(page.first("dc.type", "dcterms.type", "citation_article_type"))
+        if "working paper" in type_value or "discussion paper" in type_value:
+            kind = "working_paper"
+            series = page.first("citation_series_title", "dc.relation.ispartofseries")
+    return Paper(
+        page.first("citation_title", "dc.title", "dcterms.title", "og:title"),
+        page.values("citation_author", "dc.creator", "dcterms.creator"),
+        page_date(page), page.first("citation_journal_title") if kind == "other" else "",
+        doi, official, "", kind,
+        plain(page.first("citation_abstract", "dc.description", "dcterms.abstract",
+                         "description", "og:description")),
+        evidence=[official], publisher_id=publisher_id, series=series,
+    )
+
+
+def merge_publisher(paper, original):
+    if original.title and canonical(original.title) != canonical(paper.title):
+        raise AcademicError("Registry and publisher titles differ")
+    if original.authors and (len(original.authors) > len(paper.authors) or not all(
+        same_author(registered, page_author)
+        for registered, page_author in zip(paper.authors, original.authors)
+    )):
+        raise AcademicError("Registry and publisher authors differ")
+    if original.publication_date and original.publication_date[:4] != paper.publication_date[:4]:
+        raise AcademicError("Registry and publisher publication years differ")
+    if original.journal and paper.journal and canonical(original.journal) != canonical(paper.journal):
+        raise AcademicError("Registry and publisher journal names differ")
+    paper.journal = paper.journal or original.journal
+    if original.kind == "working_paper" and not paper.journal:
+        paper.kind = original.kind
+        paper.series = original.series or paper.series
+        if len(original.publication_date) >= len(paper.publication_date):
+            paper.publication_date = original.publication_date
+    paper.publisher_id = original.publisher_id
+    paper.official_url = original.official_url
+    paper.abstract = paper.abstract or original.abstract
+    paper.evidence.extend(original.evidence)
+
+
 def verify(http, candidate):
-    requested_doi = candidate.doi
-    known_url, known_pdf = CASES.get(requested_doi, ("", ""))
-    if requested_doi:
-        paper, pdfs = crossref_paper(http, requested_doi)
-        if paper.kind == "other":
-            raise SourceError("Work type is outside research scope")
-        if not (paper.title and paper.authors and paper.publication_date):
-            raise SourceError("Crossref bibliographic fields are incomplete")
-        if requested_doi.startswith("10.3386/"):
-            known_url = known_url or f"https://www.nber.org/papers/{requested_doi.split('/', 1)[1]}"
-    else:
-        paper, pdfs = None, []
-    url = known_url or (candidate.url if series_identity(candidate.url) else "")
-    url = url or (paper.official_url if paper else "")
-    if not url:
-        raise SourceError("No official landing page")
-    data, official = http.read(url)
-    host = urlsplit(official).hostname
-    if host in CATALOG_HOSTS:
-        raise SourceError("DOI did not resolve to a publisher")
-    published_id = series_identity(official)
-    official = public_reference(official)
-    page = CitationPage(data)
-    title = page.first("citation_title", "dc.title", "og:title")
-    authors = page.values("citation_author", "dc.creator")
-    published = page_date(page)
-    journal = page.first("citation_journal_title")
-    published_doi = normalize_doi(page.first("citation_doi", "dc.identifier"))
-    abstract = plain(page.first("citation_abstract", "dc.description", "description", "og:description"))
-    if paper is None and published_doi:
-        paper, pdfs = crossref_paper(http, published_doi)
-    if not title:
-        raise SourceError("Official page lacks citable title")
+    doi = candidate.doi
+    known_url, known_pdf = CASES.get(doi, ("", ""))
+    if not known_url and re.fullmatch(r"10\.3386/w\d+", doi):
+        known_url = f"https://www.nber.org/papers/{doi.split('/', 1)[1]}"
+    paper, pdfs, problems = None, [], []
+    if doi:
+        try:
+            paper, pdfs = registered_paper(http, doi)
+        except (NetworkError, NotFound) as error:
+            problems.append(error)
+        if paper and not (paper.title and paper.authors and paper.publication_date):
+            raise AcademicError("DOI registry bibliographic fields are incomplete")
+
+    locations = dict.fromkeys(url for url in (
+        known_url, candidate.url if series_identity(candidate.url) else "",
+        paper.official_url if paper else "", candidate.url,
+    ) if is_landing(url))
+    for url in locations:
+        try:
+            data, effective = http.read(url)
+        except (NetworkError, NotFound) as error:
+            problems.append(error)
+            continue
+        if not is_landing(effective):
+            continue
+        official = public_reference(effective)
+        page = CitationPage(data)
+        page_doi = normalize_doi(page.first("citation_doi", "dc.identifier"))
+        if page_doi and doi and page_doi != doi:
+            raise AcademicError("Registry and publisher DOIs differ")
+        original = publisher_paper(page, official, doi or page_doi, series_identity(official))
+        if paper is None:
+            if original.kind == "working_paper" and original.title and original.authors and original.publication_date:
+                paper = original
+            elif page_doi and not doi:
+                paper, pdfs = registered_paper(http, page_doi)
+            else:
+                continue
+        if paper is not original:
+            merge_publisher(paper, original)
+        page_links = [*page.values("citation_pdf_url"), *page.values("dc.identifier")]
+        page_links.extend(link for link in page.links if urlsplit(link).path.casefold().endswith(".pdf"))
+        pdfs = [*page_links, *pdfs]
+        break
+
     if paper is None:
-        if not (published_id and len(authors) and published):
-            raise SourceError("Publisher citation data incomplete without DOI")
-        paper = Paper(title, authors, published, journal, "", official, "", "working_paper")
-    else:
-        if paper.kind == "other":
-            raise SourceError("Work type is outside research scope")
-        if canonical(title) != canonical(paper.title):
-            raise SourceError("Crossref and publisher titles differ")
-        if authors and (len(authors) > len(paper.authors) or not all(
-            same_author(crossref_author, publisher_author)
-            for crossref_author, publisher_author in zip(paper.authors, authors)
-        )):
-            raise SourceError("Crossref and publisher authors differ")
-        if published_doi and published_doi != paper.doi:
-            raise SourceError("Crossref and publisher DOIs differ")
-        if published and published[:4] != paper.publication_date[:4]:
-            # Online-first and issue dates can legitimately be in different years.
-            raise SourceError("Publisher date differs from the Crossref publication year")
-        if journal and paper.journal and canonical(journal) != canonical(paper.journal):
-            raise SourceError("Crossref and publisher journal names differ")
-    if paper.kind == "journal_article" and not (paper.doi and (paper.journal or journal)):
-        raise SourceError("Journal article lacks DOI or venue")
-    paper.official_url = official
-    paper.publisher_id = published_id
-    paper.journal = paper.journal or journal
-    paper.abstract = paper.abstract or abstract
+        if error := next((problem for problem in problems if isinstance(problem, NetworkError)), None):
+            raise error
+        raise AcademicError("No complete DOI registry or verified institutional repository record")
+    if paper.kind not in {"journal_article", "working_paper", "preprint"}:
+        raise AcademicError("Work type is outside research scope")
+    if paper.kind == "journal_article" and not (paper.doi and paper.journal):
+        raise AcademicError("Journal article lacks DOI or journal")
     paper.citations = candidate.citations
-    paper.evidence.append(official)
-    if published_id.startswith("IZA:"):
-        pdfs.append(f"https://docs.iza.org/dp{published_id.split(':')[1]}.pdf")
-    links = [known_pdf, *page.values("citation_pdf_url"), *pdfs]
-    links.extend(link for link in page.links if urlsplit(link).path.casefold().endswith(".pdf"))
-    approved_hosts = {host} | ({f"www.{host}"} if host and not host.startswith("www.") else set())
-    if host:
-        approved_hosts.add(host.removeprefix("www."))
-    if published_id.startswith("IZA:"):
-        approved_hosts |= {"docs.iza.org", "ftp.iza.org"}
-    for link in links:
-        target = urljoin(official, link) if link else ""
-        if target and urlsplit(target).hostname in approved_hosts:
+    if not paper.abstract and canonical(candidate.title) == canonical(paper.title):
+        paper.abstract = candidate.abstract
+    if paper.publisher_id.startswith("IZA:"):
+        pdfs.append(f"https://docs.iza.org/dp{paper.publisher_id.split(':')[1]}.pdf")
+    if not is_landing(paper.official_url):
+        paper.official_url = next((url for url in pdfs if is_landing(url)), paper.official_url)
+    paper.official_url = public_reference(paper.official_url)
+    approved = publisher_hosts(paper.official_url)
+    for link in (known_pdf, *pdfs, *candidate.pdf_urls):
+        target = urljoin(paper.official_url, link) if link else ""
+        if target and urlsplit(target).hostname in approved:
             try:
                 check_url(target, http.hosts)
                 paper.pdf_url = public_reference(target)
-            except SourceError:
+            except NetworkError as error:
+                problems.append(error)
                 continue
             break
+    if not paper.pdf_url:
+        network_problem = next((problem for problem in problems if isinstance(problem, NetworkError)), None)
+        if network_problem:
+            paper.access_issue = str(network_problem)
     return paper

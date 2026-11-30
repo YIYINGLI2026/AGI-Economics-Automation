@@ -14,7 +14,7 @@ from pypdf.errors import PyPdfError
 
 from .models import Paper, canonical
 from .notebooklm import PENDING_INTEGRATION
-from .sources import SourceError
+from .sources import NetworkError, SourceError, publisher_hosts
 
 MAX_PDF_BYTES = 40 * 1024 * 1024
 
@@ -128,12 +128,8 @@ def download(http, paper, directory):
         path = Path(temporary.name)
         try:
             with http.open(paper.pdf_url) as response:
-                official = urlsplit(paper.official_url).hostname.removeprefix("www.")
-                effective = urlsplit(response.geturl()).hostname.removeprefix("www.")
-                if effective != official and not (
-                    official == "iza.org" and effective in {"docs.iza.org", "ftp.iza.org"}
-                ):
-                    raise PdfError("PDF redirected away from the verified publisher")
+                if urlsplit(response.geturl()).hostname not in publisher_hosts(paper.official_url):
+                    raise NetworkError("PDF redirected away from the verified publisher")
                 length = response.headers.get("Content-Length", "")
                 size = int(length) if length.isdecimal() else None
                 if size is not None and size > MAX_PDF_BYTES:
@@ -153,6 +149,6 @@ def download(http, paper, directory):
             os.replace(path, destination)
             return checksum, count
         except (URLError, OSError, HTTPException):
-            raise PdfError("PDF transfer did not complete") from None
+            raise NetworkError("PDF transfer did not complete") from None
         finally:
             path.unlink(missing_ok=True)

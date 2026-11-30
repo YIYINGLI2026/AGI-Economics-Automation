@@ -76,7 +76,20 @@ jobs:
             python -m research "${args[@]}" --doi 10.3386/w32487 2>&1 | tee -a "$output/run.log"
             cmp "$index" "$RUNNER_TEMP/first-pass.json"
           else
-            python -m research "${args[@]}" --limit 3 2>&1 | tee "$output/run.log"
+            python -m research "${args[@]}" --limit 3 --report "$output/discover-report.json" 2>&1 | tee "$output/run.log"
+          fi
+      - name: Publish Discover counts
+        if: always() && inputs.mode == 'discover'
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/research-output/discover-report.json"
+          if [[ -f "$report" ]]; then
+            {
+              echo '### Discover diagnostics'
+              echo '~~~json'
+              cat "$report"
+              echo '~~~'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Save index and attach run results
         if: always()
