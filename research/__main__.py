@@ -74,6 +74,7 @@ def merge_candidate(previous, incoming):
         abstract=incoming.abstract if len(incoming.abstract) > len(previous.abstract) else previous.abstract,
         venue=previous.venue or incoming.venue,
         pdf_urls=tuple(dict.fromkeys((*previous.pdf_urls, *incoming.pdf_urls))),
+        crossref_record=previous.crossref_record or incoming.crossref_record,
     )
 
 
@@ -104,7 +105,7 @@ def discover(http, index, directory, today, limit, api_key, report=None):
     totals = defaultdict(int)
     windows = (today - RECENT_WINDOWS[0], today - RECENT_WINDOWS[1], discovery_start(today))
     for tier, start in enumerate(windows):
-        keys = set()
+        keys = {key for key, (_, paper) in screened.items() if paper is not None}
         for name, search in discovery_queries(http, start, today, tier, api_key):
             if name in disabled:
                 continue

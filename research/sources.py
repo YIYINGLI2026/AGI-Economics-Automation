@@ -2,7 +2,8 @@
 
 import json
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
@@ -42,6 +43,7 @@ DEFAULT_HOSTS = {
     "direct.mit.edu", "journals.uchicago.edu", "www.federalreserve.gov",
     "www.newyorkfed.org", "www.econstor.eu", "econstor.eu", "zenodo.org",
     "osf.io",
+    "bristoluniversitypressdigital.com", "journals.sagepub.com", "www.worldscientific.com",
 }
 CATALOG_HOSTS = {"api.crossref.org", "api.openalex.org", "api.datacite.org", "doi.org", "dx.doi.org"}
 SERIES_NAMES = {
@@ -108,23 +110,40 @@ class PublicHTTP:
         self.hosts = DEFAULT_HOSTS | set(additional_hosts)
         self.opener = build_opener(Redirects(self.hosts))
         self.unavailable = set()
+        self.crossref_ready_at = 0.0
 
     def open(self, url):
         host = check_url(url, self.hosts)
         if host in self.unavailable:
             raise NetworkError(f"{host}: unavailable earlier in this run")
-        try:
-            return self.opener.open(Request(url, headers={"User-Agent": "AGI-Economics-Automation/0.1"}), timeout=20)
-        except HTTPError as error:
-            error.close()
-            if error.code == 404:
-                raise NotFound(f"{host}: HTTP 404") from None
-            if error.code == 429:
+        for attempt in range(2):
+            if host == "api.crossref.org":
+                delay = self.crossref_ready_at - time.monotonic()
+                if delay > 10:
+                    raise NetworkError(f"{host}: Retry-After still active")
+                if delay > 0:
+                    time.sleep(delay)
+                self.crossref_ready_at = time.monotonic() + 0.5
+            try:
+                return self.opener.open(
+                    Request(url, headers={"User-Agent": "AGI-Economics-Automation/0.1"}), timeout=20
+                )
+            except HTTPError as error:
+                error.close()
+                if error.code == 404:
+                    raise NotFound(f"{host}: HTTP 404") from None
+                if error.code == 429 and host == "api.crossref.org":
+                    retry_after = error.headers.get("Retry-After", "") if error.headers else ""
+                    delay = max(1, int(retry_after)) if retry_after.isdecimal() else 3
+                    self.crossref_ready_at = time.monotonic() + delay
+                    if attempt == 0 and delay <= 10:
+                        continue
+                elif error.code == 429:
+                    self.unavailable.add(host)
+                raise NetworkError(f"{host}: HTTP {error.code}") from None
+            except (URLError, TimeoutError):
                 self.unavailable.add(host)
-            raise NetworkError(f"{host}: HTTP {error.code}") from None
-        except (URLError, TimeoutError):
-            self.unavailable.add(host)
-            raise NetworkError(f"{host}: network connection failed") from None
+                raise NetworkError(f"{host}: network connection failed") from None
 
     def read(self, url, limit=5 * 1024 * 1024):
         try:
@@ -181,6 +200,7 @@ class Candidate:
     abstract: str = ""
     venue: str = ""
     pdf_urls: tuple[str, ...] = ()
+    crossref_record: dict | None = field(default=None, repr=False)
 
     @property
     def key(self):
@@ -214,7 +234,8 @@ def crossref_search(http, topic, start, end, *, formal_only=False, prefix=None):
     records = http.json(f"{CROSSREF}?{urlencode(params)}")["message"]["items"]
     return [Candidate(doi, crossref_landing(record), title=next(iter(record.get("title") or []), ""),
                       abstract=plain(record.get("abstract") or ""),
-                      venue=next(iter(record.get("container-title") or []), ""))
+                      venue=next(iter(record.get("container-title") or []), ""),
+                      crossref_record=record)
             for record in records if (doi := normalize_doi(record.get("DOI", "")))]
 
 
@@ -267,8 +288,9 @@ def crossref_landing(record):
     return next((url for url in (primary, record.get("URL")) if is_landing(url)), "")
 
 
-def crossref_paper(http, doi):
-    record = http.json(f"{CROSSREF}/{quote(doi, safe='/')}")["message"]
+def crossref_paper(http, doi, record=None):
+    if record is None:
+        record = http.json(f"{CROSSREF}/{quote(doi, safe='/')}")["message"]
     if normalize_doi(record.get("DOI", "")) != doi:
         raise AcademicError("Crossref returned a different DOI")
     title = plain(next(iter(record.get("title") or []), ""))
@@ -338,9 +360,9 @@ def datacite_paper(http, doi):
     )
 
 
-def registered_paper(http, doi):
+def registered_paper(http, doi, crossref_record=None):
     try:
-        return crossref_paper(http, doi)
+        return crossref_paper(http, doi, crossref_record)
     except NotFound:
         return datacite_paper(http, doi)
 
@@ -432,11 +454,12 @@ def verify(http, candidate):
     paper, pdfs, problems = None, [], []
     if doi:
         try:
-            paper, pdfs = registered_paper(http, doi)
+            paper, pdfs = registered_paper(http, doi, candidate.crossref_record)
         except (NetworkError, NotFound) as error:
             problems.append(error)
         if paper and not (paper.title and paper.authors and paper.publication_date):
-            raise AcademicError("DOI registry bibliographic fields are incomplete")
+            paper, pdfs = None, []
+            problems.append(AcademicError("DOI registry bibliographic fields are incomplete"))
 
     locations = dict.fromkeys(url for url in (
         known_url, candidate.url if series_identity(candidate.url) else "",

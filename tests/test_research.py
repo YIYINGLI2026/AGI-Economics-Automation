@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from pypdf import PdfWriter
@@ -16,7 +17,7 @@ from research.archive import Index, PdfError, download
 from research.models import normalize_doi, topics_for
 from research.notebooklm import PENDING_INTEGRATION
 from research.sources import (
-    CASES, DEFAULT_HOSTS, Candidate, NetworkError, NotFound, SourceError, check_url,
+    CASES, DEFAULT_HOSTS, Candidate, NetworkError, NotFound, PublicHTTP, SourceError, check_url,
     crossref_search, openalex_search, publisher_list, verify,
 )
 
@@ -307,6 +308,27 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(paper.series, "NBER Working Paper Series")
         self.assertIsNone(paper.citations)
         self.assertEqual(paper.pdf_url, PDF)
+
+    def test_crossref_search_metadata_needs_no_second_request(self):
+        registry_record = self.http.json("https://api.crossref.org/works/" + DOI)["message"]
+        with patch.object(self.http, "json", side_effect=NetworkError("Crossref: HTTP 429")) as registry:
+            paper = verify(self.http, Candidate(DOI, crossref_record=registry_record))
+        registry.assert_not_called()
+        self.assertEqual((paper.doi, paper.title, paper.pdf_url), (DOI, TITLE, PDF))
+
+    def test_crossref_rate_limit_retries_after_short_wait(self):
+        url = "https://api.crossref.org/works/" + DOI
+        http = PublicHTTP()
+        limit = HTTPError(url, 429, "Too Many Requests", {"Retry-After": "2"}, None)
+        response = Response(b"{}", url)
+        with (
+            patch.object(http.opener, "open", side_effect=[limit, response]) as request,
+            patch("research.sources.time.monotonic", return_value=100),
+            patch("research.sources.time.sleep") as wait,
+        ):
+            self.assertEqual(http.json(url), {})
+        self.assertEqual(request.call_count, 2)
+        wait.assert_called_once_with(2)
 
     def test_discover_report_separates_academic_rejection_and_access_denial(self):
         irrelevant = Candidate("10.1234/clinical", title="AI for cancer detection",
