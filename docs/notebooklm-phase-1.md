@@ -1,5 +1,7 @@
 # NotebookLM 第一阶段接入验证
 
+已确认目标笔记本使用个人版。后续方案及本次核验范围见[个人版 NotebookLM 云端导入评估](personal-notebooklm-options.md)。
+
 目标是在现有的 **AGI/AAI Economics Research Library** 中添加并验证一篇论文。首次验收通过后再考虑定时任务。
 
 ## 2026 年 11 月 30 日的核实结果
