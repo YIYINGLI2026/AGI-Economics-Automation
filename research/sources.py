@@ -28,11 +28,18 @@ SERIES = {
     "federalreserve.gov": ("FED", r"/econres/feds/([^/]+)\.htm$"),
     "newyorkfed.org": ("NYFED", r"/research/staff_reports/(sr\d+)(?:\.html|/|$)"),
     "econstor.eu": ("ECONSTOR", r"/handle/10419/(\d+)(?:/|$)"),
+    "economics.mit.edu": ("MIT", r"/research/working-papers/([^/]+)(?:/|$)"),
 }
 SERIES_LISTS = (
     "https://cepr.org/publications/discussion-papers",
     "https://www.iza.org/publications/dps",
 )
+OPEN_REPOSITORIES = {
+    "econstor.eu", "zenodo.org", "osf.io", "dash.harvard.edu", "ora.ox.ac.uk",
+    "repository.cam.ac.uk", "economics.mit.edu", "openknowledge.worldbank.org",
+    "nber.org", "cepr.org", "iza.org", "docs.iza.org", "ftp.iza.org",
+    "federalreserve.gov", "newyorkfed.org",
+}
 DEFAULT_HOSTS = {
     "api.crossref.org", "api.openalex.org", "api.datacite.org", "doi.org",
     "www.nber.org", "nber.org", "cepr.org", "www.cepr.org",
@@ -44,12 +51,13 @@ DEFAULT_HOSTS = {
     "www.newyorkfed.org", "www.econstor.eu", "econstor.eu", "zenodo.org",
     "osf.io",
     "bristoluniversitypressdigital.com", "journals.sagepub.com", "www.worldscientific.com",
-}
+} | OPEN_REPOSITORIES | {"www.repository.cam.ac.uk"}
 CATALOG_HOSTS = {"api.crossref.org", "api.openalex.org", "api.datacite.org", "doi.org", "dx.doi.org"}
 SERIES_NAMES = {
     "NBER": "NBER Working Paper Series", "CEPR": "CEPR Discussion Papers",
     "IZA": "IZA Discussion Papers", "FED": "Finance and Economics Discussion Series",
     "NYFED": "Federal Reserve Bank of New York Staff Reports",
+    "MIT": "MIT Economics Working Papers",
 }
 
 
@@ -297,7 +305,10 @@ def crossref_paper(http, doi, record=None):
     authors = [" ".join(filter(None, (author.get("given"), author.get("family"))))
                for author in record.get("author") or []]
     authors = [author for author in authors if author]
-    if doi.startswith("10.3386/w"):
+    subtype = canonical(record.get("subtype") or "")
+    if subtype in {"speech", "policy commentary", "editorial", "commentary"}:
+        kind = "speech_or_commentary"
+    elif doi.startswith("10.3386/w"):
         kind = "working_paper"
     elif record.get("type") == "journal-article":
         kind = "journal_article"
@@ -315,7 +326,8 @@ def crossref_paper(http, doi, record=None):
                       if (normalized := normalize_doi(item.get("id", ""))) and normalized != doi})
     abstract = plain(record.get("abstract") or "")
     pdfs = [link["URL"] for link in record.get("link") or [] if link.get("URL")
-            and link.get("content-type") == "application/pdf"]
+            and link.get("content-type") == "application/pdf"
+            and link.get("intended-application") != "text-mining"]
     return Paper(
         title, authors, published, container if kind == "journal_article" else "", doi,
         crossref_landing(record) or doi_url(doi), "", kind,
@@ -510,16 +522,21 @@ def verify(http, candidate):
         paper.official_url = next((url for url in pdfs if is_landing(url)), paper.official_url)
     paper.official_url = public_reference(paper.official_url)
     approved = publisher_hosts(paper.official_url)
+    alternatives = []
     for link in (known_pdf, *pdfs, *candidate.pdf_urls):
         target = urljoin(paper.official_url, link) if link else ""
-        if target and urlsplit(target).hostname in approved:
+        host = urlsplit(target).hostname or ""
+        # OpenAlex locations are DOI-bound and explicitly flagged as OA by the adapter.
+        if target and (host in approved or (
+            link in candidate.pdf_urls and host.removeprefix("www.") in OPEN_REPOSITORIES
+        )):
             try:
                 check_url(target, http.hosts)
-                paper.pdf_url = public_reference(target)
+                alternatives.append(public_reference(target))
             except NetworkError as error:
                 problems.append(error)
-                continue
-            break
+    paper.pdf_options = tuple(dict.fromkeys(alternatives))
+    paper.pdf_url = next(iter(paper.pdf_options), "")
     if not paper.pdf_url:
         network_problem = next((problem for problem in problems if isinstance(problem, NetworkError)), None)
         if network_problem:

@@ -15,12 +15,12 @@ python -m research --doi 10.3386/w32487
 python -m research --limit 3
 ```
 
-第一条检索命令定向核验 Acemoglu（2024）*The Simple Macroeconomics of AI*，NBER Working Paper 32487。第二条命令发现近期论文，最多新增 3 篇，可通过 `--limit 1` 或 `--limit 2` 缩小范围。新论文不足时可以输出 0 篇。重跑已归档 DOI 会报告重复。默认在 `research-data/index.json` 持久保存索引，将验证通过的 PDF 写入 `research-data/pdf/<SHA-256>.pdf`。用 `--index`、`--pdf-dir` 可更改路径。删除本地文件或 Actions artifact 过期后，历史索引仍保留；若需要对同一篇论文重新下载，可使用单独的空索引作验证。
+第一条检索命令定向核验 Acemoglu（2024）*The Simple Macroeconomics of AI*，NBER Working Paper 32487。第二条命令发现近期论文，最多收录 3 篇已核验论文，可通过 `--limit 1` 或 `--limit 2` 缩小范围。新论文不足时可以输出 0 篇。重跑已归档 DOI 会报告重复。默认在 `research-data/index.json` 持久保存索引，将验证通过的 PDF 写入 `research-data/pdf/<SHA-256>.pdf`。用 `--index`、`--pdf-dir` 可更改路径。删除本地文件或 Actions artifact 过期后，历史索引仍保留；若需要对同一篇论文重新下载，可使用单独的空索引作验证。
 
 ## 检索与核验
 
 - Crossref 用主题与出版日期搜索，另用 `10.3386` 前缀补充 NBER。OpenAlex 提供搜索和引文数，可在运行环境设置 `OPENALEX_API_KEY`。CEPR 和 IZA 的发布列表提供额外候选，也可由 OpenAlex 发现系列页面。每个连接器查询少量候选，目标为每日小规模精选，覆盖率受源站索引和网页格式影响。
-- 顺序为最近 7 日的正式期刊研究、最近 30 日的成果、近 3 年的高相关候选。第三层要求可信经济学期刊或研究机构，或 OpenAlex 报告至少 20 次引用。各层都要求相关主题和原创研究信号。医学诊断、工程性能及纯技术基准测试只有明确研究经济结果时才继续核验。筛选是保守规则，标题与摘要不足以确认相关性或原创性时跳过。仅有月或年时使用最早可能日期筛选；索引保留数据源原始日期精度。工作论文、预印本和期刊文献分别标记。
+- 顺序为最近 7 日的研究、最近 30 日的成果、近 3 年的高相关候选。同一时间层优先期刊原创研究及可信经济学期刊和机构。第三层要求可信经济学期刊或研究机构，或 OpenAlex 报告至少 20 次引用。各层都要求相关主题和原创研究信号。医学诊断、工程性能及纯技术基准测试只有明确研究经济结果时才继续核验。筛选是保守规则，标题与摘要不足以确认相关性或原创性时跳过。仅有月或年时使用最早可能日期筛选；索引保留数据源原始日期精度。工作论文、预印本和期刊文献分别标记。
 - 优先查 Crossref 注册记录。若 Crossref 明确返回 HTTP 404，查询 DataCite。使用注册方的原文 URL、学术索引提供的发布方原文 URL，或有明确编号的官方库记录。NBER、CEPR、IZA、联储工作论文及带工作论文类型的 EconStor 条目可以用完整的官方库元数据核验。HTTP 403、超时和未放行域名计为访问受阻。注册元数据完整时仍可验证论文，再独立验证可取得的官方 PDF。保留核验来源，元数据冲突时跳过。
 - 下载限于批准的 HTTPS 学术域名，默认 40 MiB 上限。检查完整长度、PDF 签名、文件尾、页面结构，并核对前两页的标题和第一作者。扫描文件、登录页面、损坏文件或校验不通过的文献留在下载失败或不可用状态。需要额外出版社域名时先确认其官方身份，用 `--allow-host` 明确放行。
 - 索引以 DOI 或正式系列编号标识文献，标题、作者和年份辅助去重；Crossref 版本关系用于识别对应的预印本、工作论文与期刊版本。保留新增的正式版本记录；文件字节相同则重用 SHA-256。每条记录包含出版时间、期刊或系列、网址、主题、检索日期、下载状态及 NotebookLM 导入状态。
@@ -39,13 +39,21 @@ python -m research --limit 3
 
 ## Discover 诊断与索引兼容
 
-`total_candidates` 累计本次实际查询返回的候选条目，包含不同查询和时间层中的重复出现。其余候选计数按唯一标识统计。主要字段依次为 `unique_candidates`、`relevance_passed`、`verified`、`academic_rejections`、`network_blocked`、`pdf_downloads`、`duplicates` 和 `accepted`。缺少获准 PDF 链接、PDF 校验失败及因运行上限未评估的候选分别列出。通过元数据核验的候选仍可能因日期、原创性或下载失败落选。哈希重复可计为下载成功和重复，只有新归档合格论文计为最终入选。
+`total_candidates` 累计本次实际查询返回的候选条目，包含不同查询和时间层中的重复出现。其余候选计数按唯一标识统计。主要字段依次为 `unique_candidates`、`relevance_passed`、`verified`、`academic_rejections`、`network_blocked`、`pdf_downloads`、`duplicates` 和 `accepted`。缺少获准 PDF 链接、PDF 校验失败及因运行上限未评估的候选分别列出。通过元数据核验的候选仍可能因日期、原创性或下载失败落选。哈希重复可计为下载成功和重复。最终入选以新增学术收录计数，PDF 下载独立统计。
 
 `queries_by_source` 列出各来源成功的查询次数，`source_failures` 记录连接器停止前的原因，`access_reasons` 汇总候选级的访问障碍。Crossref 搜索结果已包含的 DOI 注册元数据直接用于核验，减少按 DOI 重复查询。Crossref 请求间隔至少约 0.5 秒。遇到 429 时，短暂等待后最多重试一次，等待时间过长则保留为访问障碍。
 
 新记录将未知引文数保存为 JSON `null`，来源明确返回的零引用保存为 `0`。工作论文系列使用独立的 `series` 字段，期刊名使用 `journal`。旧索引条目直接读取，历史值不推断或自动迁移。
 
-## 2026 年 11 月 30 日真实验证
+## 学术清单与 PDF 归档
+
+Discover 对查询返回的相关候选完成核验后，最多收录 3 篇。选满后停止扩展时间范围。每层保留有限的来源查询结果，核验阶段取消旧版每层 50 条的截断。期刊原创研究、工作论文和预印本分开记录，演讲、社论和政策评论不进入原创研究清单。期刊类别依据出版社或 DOI 注册类型，无法独立证明单篇论文的同行评审过程。
+
+- `verified-academic-literature.json` 是本次学术收录清单，包括原文链接和选择原因。四个独立字段为 `academic_screening_status`、`metadata_verification_status`、`pdf_download_status` 和 `notebooklm_import_status`。暂时没有可用 PDF 时，其状态为 `Pending Download`，仍会写入 `research-index`。旧索引条目按旧格式读取。
+- `downloaded-pdf-archive.json` 是本次成功下载并验证的文件清单，包含 SHA-256、字节数和来源。每个 SHA-256 只列一次，同次下载的 PDF 位于 `pdf/`。两份清单在本地默认写入索引目录，在 Actions 中随 `research-results` 提供。没有结果时也会输出空清单。已收录论文通过 DOI 等标识去重。可用 `--doi` 重试已知 DOI 的待下载论文。
+- PDF 优先尝试出版方直链和 NBER、CEPR、IZA 等官方版本，然后尝试 OpenAlex 标为开放获取、指向获准学术存储库的版本。跨站备用来源仍需核对 PDF 标题与作者、校验文件完整性与 SHA-256。来源受限、没有合法直链或验证失败时，留下原文链接与待下载原因。
+
+## 旧版基线（2026 年 11 月 30 日）
 
 使用独立验证分支在 GitHub 托管运行器执行 Discover。运行读取生产索引，跳过写回步骤。离线测试 16 项通过，工作流静态检查通过。
 

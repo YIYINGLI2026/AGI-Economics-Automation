@@ -47,10 +47,13 @@ class Index:
         self.path = path
         self.entries = json.loads(path.read_text(encoding="utf-8"))["papers"] if path.exists() else {}
 
-    def duplicate(self, paper):
+    def duplicate(self, paper, *, include_pending=False):
         key = paper_key(paper)
         for existing_key, entry in self.entries.items():
-            if entry["download_status"] not in {"downloaded", "duplicate_content"}:
+            admitted = entry.get("academic_screening_status") == "Accepted"
+            if entry["download_status"] not in {"downloaded", "duplicate_content"} and not (
+                include_pending and admitted
+            ):
                 continue
             same_version = entry["kind"] == paper.kind and matching_research(entry, paper)
             if key == existing_key or same_version:
@@ -71,6 +74,16 @@ class Index:
         previous = self.entries.get(key, {})
         record = paper.index_entry(date)
         record.update(download_status=status, **fields)
+        record["academic_screening_status"] = "Accepted" if (
+            fields.get("selection_reason") or previous.get("academic_screening_status") == "Accepted"
+        ) else "Not Screened"
+        record["metadata_verification_status"] = "Verified"
+        record["pdf_download_status"] = {
+            "downloaded": "Downloaded",
+            "duplicate_content": "Downloaded (Duplicate Content)",
+        }.get(status, "Pending Download")
+        if previous.get("selection_reason"):
+            record.setdefault("selection_reason", previous["selection_reason"])
         record["notebooklm_import_status"] = previous.get("notebooklm_import_status", PENDING_INTEGRATION)
         record["related_records"] = sorted(
             existing_key for existing_key, existing in self.entries.items()
@@ -115,7 +128,10 @@ def validate_pdf(path, paper):
         raise PdfError("PDF parser could not verify the document") from None
     if canonical(paper.title) not in text:
         raise PdfError("PDF title does not match official metadata")
-    first = canonical(paper.authors[0]).split()
+    name = paper.authors[0]
+    if "," in name:
+        name = name.split(",", 1)[0]
+    first = canonical(name).split()
     if not first or first[-1] not in text.split():
         raise PdfError("PDF first author does not match official metadata")
 
@@ -128,7 +144,8 @@ def download(http, paper, directory):
         path = Path(temporary.name)
         try:
             with http.open(paper.pdf_url) as response:
-                if urlsplit(response.geturl()).hostname not in publisher_hosts(paper.official_url):
+                source = paper.pdf_url if paper.pdf_url in paper.pdf_options else paper.official_url
+                if urlsplit(response.geturl()).hostname not in publisher_hosts(source):
                     raise NetworkError("PDF redirected away from the verified publisher")
                 length = response.headers.get("Content-Length", "")
                 size = int(length) if length.isdecimal() else None

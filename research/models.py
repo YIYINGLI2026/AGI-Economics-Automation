@@ -19,7 +19,7 @@ TOPICS = {
     "Leisure and Tourism Demand": r"leisure|tourism demand|travel demand",
 }
 AI = r"artificial intelligence|\bai\b|\bagi\b|\baai\b|large language model|agentic ai|machine learning"
-OPINION = r"^(editorial|foreword|commentary|comment on|book review|letter to the editor|news)\b"
+OPINION = r"^(editorial|foreword|commentary|comment on|book review|letter to the editor|news|speech|remarks|policy commentary|keynote)\b"
 RESEARCH = r"\b(model\w*|estimat\w*|evidence|experiment\w*|theor\w*|data|survey\w*|empiric\w*|analy[sz]\w*)\b"
 TECHNICAL = r"\b(clinical|patient|cancer|diagnos\w*|imaging|segmentation|detection|microgrid|robot navigation|benchmark\w*|fault prediction)\b"
 ECON_JOURNALS = {
@@ -30,7 +30,9 @@ ECON_JOURNALS = {
     "review of economics and statistics", "journal of labor economics",
     "journal of economic growth", "journal of monetary economics", "labour economics",
     "journal of public economics", "journal of development economics", "economic journal",
-    "the economic journal",
+    "the economic journal", "economics letters", "economic modelling", "research policy",
+    "journal of economic dynamics and control", "international tax and public finance",
+    "journal of applied econometrics", "applied economics",
 }
 
 
@@ -102,6 +104,7 @@ class Paper:
     citations: int | None = None
     series: str = ""
     access_issue: str = ""
+    pdf_options: tuple[str, ...] = ()
 
     def research_eligible(self) -> bool:
         return bool(
@@ -112,7 +115,7 @@ class Paper:
 
     def reputable_source(self) -> bool:
         return economics_venue(self.journal) or self.publisher_id.startswith(
-            ("NBER:", "CEPR:", "IZA:", "FED:", "NYFED:")
+            ("NBER:", "CEPR:", "IZA:", "FED:", "NYFED:", "MIT:")
         )
 
     def rank(self, today: date) -> int | None:
@@ -126,7 +129,7 @@ class Paper:
         except ValueError:
             return None
         age = (today - earliest).days
-        if 0 <= age <= 7 and self.kind == "journal_article":
+        if 0 <= age <= 7:
             return 0
         if 0 <= age <= 30:
             return 1
@@ -140,6 +143,7 @@ class Paper:
         entry = asdict(self)
         del entry["abstract"]
         del entry["access_issue"]
+        del entry["pdf_options"]
         entry["research_topics"] = topics_for(self.title, self.abstract)
         entry["retrieval_date"] = retrieval_date.isoformat()
         return entry

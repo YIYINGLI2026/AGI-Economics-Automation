@@ -237,7 +237,7 @@ class ResearchTests(unittest.TestCase):
         paper = verify(self.http, Candidate(doi=DOI))
         formal = replace(paper, kind="journal_article", publication_date="2026-11-29")
         self.assertEqual(formal.rank(TODAY), 0)
-        self.assertEqual(replace(formal, kind="working_paper").rank(TODAY), 1)
+        self.assertEqual(replace(formal, kind="working_paper").rank(TODAY), 0)
         self.assertEqual(replace(formal, publication_date="2026-11-02").rank(TODAY), 1)
         self.assertEqual(replace(paper, citations=30).rank(TODAY), 2)
         self.assertEqual(paper.rank(TODAY), 2)
@@ -315,6 +315,52 @@ class ResearchTests(unittest.TestCase):
             paper = verify(self.http, Candidate(DOI, crossref_record=registry_record))
         registry.assert_not_called()
         self.assertEqual((paper.doi, paper.title, paper.pdf_url), (DOI, TITLE, PDF))
+
+    def test_discover_admits_verified_paper_when_pdf_is_blocked(self):
+        candidate = Candidate(DOI)
+        paper = replace(verify(self.http, candidate), publication_date="2026-11-29")
+        report_path = self.root / "report.json"
+        index = Index(self.root / "index.json")
+        queries = [("Fixture", lambda: [candidate])]
+        with (
+            patch("research.__main__.discovery_queries", return_value=queries),
+            patch("research.__main__.verify", return_value=paper),
+            patch.object(self.http, "open", side_effect=NetworkError("HTTP 403")),
+        ):
+            self.assertEqual(discover(self.http, index, self.root / "pdf", TODAY, 1, "", report_path), 0)
+            results = json.loads((self.root / "verified-academic-literature.json").read_text())
+            archive = json.loads((self.root / "downloaded-pdf-archive.json").read_text())
+            counts = json.loads(report_path.read_text())
+            # The second run must not admit the same pending paper again.
+            self.assertEqual(discover(self.http, index, self.root / "pdf", TODAY, 1, "", report_path), 0)
+        entry = results["papers"][0]
+        self.assertEqual(entry, index.entries[f"doi:{DOI}"])
+        self.assertEqual(entry["academic_screening_status"], "Accepted")
+        self.assertEqual(entry["metadata_verification_status"], "Verified")
+        self.assertEqual(entry["pdf_download_status"], "Pending Download")
+        self.assertEqual(entry["notebooklm_import_status"], PENDING_INTEGRATION)
+        self.assertTrue(entry["selection_reason"])
+        self.assertEqual(archive["files"], [])
+        self.assertEqual((counts["accepted"], counts["pdf_downloads"], counts["academic_rejections"]), (1, 0, 0))
+        self.assertEqual(json.loads(report_path.read_text())["duplicates"], 1)
+
+    def test_trusted_open_repository_fallback_is_validated(self):
+        alternate = "https://zenodo.org/records/123/files/paper.pdf"
+        untrusted = "https://untrusted.example/paper.pdf"
+        paper = verify(self.http, Candidate(DOI, pdf_urls=(alternate, untrusted)))
+        self.assertEqual(paper.pdf_options, (PDF, alternate))
+        index = Index(self.root / "index.json")
+        with patch.object(self.http, "open", side_effect=[
+            NetworkError("NBER: HTTP 403"), Response(self.http.pdf, alternate)
+        ]) as open_pdf:
+            self.assertEqual(acquire(self.http, index, self.root / "pdf", paper, TODAY), "downloaded")
+        self.assertEqual([call.args[0] for call in open_pdf.call_args_list], [PDF, alternate])
+        self.assertEqual(index.entries[f"doi:{DOI}"]["pdf_url"], alternate)
+
+    def test_policy_commentary_is_not_admitted(self):
+        paper = verify(self.http, Candidate(DOI))
+        commentary = replace(paper, title="Speech: AI and Economic Growth", publication_date="2026-11-29")
+        self.assertIsNone(commentary.rank(TODAY))
 
     def test_crossref_rate_limit_retries_after_short_wait(self):
         url = "https://api.crossref.org/works/" + DOI

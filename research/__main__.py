@@ -32,34 +32,59 @@ QUERY_TERMS = (
 )
 
 
-def acquire(http, index, directory, paper, today):
+def acquire(http, index, directory, paper, today, reason=None):
     key = paper_key(paper)
     if existing := index.duplicate(paper):
         LOGGER.info("Duplicate %s matches %s", key, existing)
         return "duplicate"
-    if not paper.pdf_url and paper.access_issue:
-        LOGGER.warning("Access blocked for %s: %s", key, paper.access_issue)
-        return "network_blocked"
-    if not paper.pdf_url:
-        index.record(paper, today, "not_available")
-        LOGGER.info("No approved PDF URL for %s", key)
-        return "not_available"
-    try:
-        digest, size = download(http, paper, directory)
-    except NetworkError as error:
-        LOGGER.warning("PDF access blocked for %s: %s", key, error)
-        return "network_blocked"
-    except SourceError as error:
-        index.record(paper, today, "download_failed")
-        LOGGER.warning("Download failed for %s: %s", key, error)
-        return "download_failed"
-    if existing := index.hash_owner(digest):
-        index.record(paper, today, "duplicate_content", sha256=digest, duplicate_of=existing)
-        LOGGER.info("Identical PDF %s already indexed by %s", key, existing)
-        return "duplicate_content"
-    index.record(paper, today, "downloaded", sha256=digest, pdf_bytes=size)
-    LOGGER.info("Downloaded %s | %s | %d bytes | SHA-256 %s", key, paper.title, size, digest)
-    return "downloaded"
+
+    fields = {"selection_reason": reason} if reason else {}
+    if reason:
+        index.record(paper, today, "pending_download", **fields)
+    status = "network_blocked" if paper.access_issue else "not_available"
+    options = paper.pdf_options or ((paper.pdf_url,) if paper.pdf_url else ())
+    for url in options:
+        source = replace(paper, pdf_url=url)
+        try:
+            digest, size = download(http, source, directory)
+        except NetworkError as error:
+            status = "network_blocked"
+            LOGGER.warning("PDF access blocked for %s: %s", key, error)
+            continue
+        except SourceError as error:
+            if status != "network_blocked":
+                status = "download_failed"
+            LOGGER.warning("PDF unavailable for %s: %s", key, error)
+            continue
+        if existing := index.hash_owner(digest):
+            index.record(source, today, "duplicate_content", sha256=digest, duplicate_of=existing, **fields)
+            LOGGER.info("Identical PDF %s already indexed by %s", key, existing)
+            return "duplicate_content"
+        index.record(source, today, "downloaded", sha256=digest, pdf_bytes=size, **fields)
+        LOGGER.info("Downloaded %s | %s | %d bytes | SHA-256 %s", key, paper.title, size, digest)
+        return "downloaded"
+    index.record(paper, today, "pending_download", pdf_pending_reason=status, **fields)
+    LOGGER.info("Pending Download for %s (%s)", key, status)
+    return status
+
+
+def selection_reason(paper, rank):
+    recency = ("最近 7 天", "最近 30 天", "近 3 年重要研究")[rank]
+    topics = "、".join(topics_for(paper.title, paper.abstract)[:3])
+    venue = paper.journal or paper.series or paper.kind
+    research_types = {"journal_article": "期刊研究", "working_paper": "工作论文", "preprint": "预印本"}
+    return f"{recency} · {research_types[paper.kind]}（{venue}）· 研究主题：{topics}"
+
+
+def write_results(directory, literature, archive):
+    directory.mkdir(parents=True, exist_ok=True)
+    for filename, field, items in (
+        ("verified-academic-literature.json", "papers", literature),
+        ("downloaded-pdf-archive.json", "files", archive),
+    ):
+        (directory / filename).write_text(
+            json.dumps({field: items}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
 
 
 def merge_candidate(previous, incoming):
@@ -86,7 +111,7 @@ def discovery_queries(http, start, today, tier, api_key):
         yield "OpenAlex", lambda query=query: openalex_search(
             http, query, start, today, api_key, important=tier == 2
         )
-    if tier == 1:
+    if tier == 0:
         yield "Crossref", lambda: crossref_search(
             http, "artificial intelligence economics", start, today, prefix="10.3386"
         )
@@ -94,7 +119,7 @@ def discovery_queries(http, start, today, tier, api_key):
             yield urlsplit(url).hostname, lambda url=url: publisher_list(http, url)
 
 
-def discover(http, index, directory, today, limit, api_key, report=None):
+def discover(http, index, directory, today, limit, api_key, report=None, results_dir=None):
     disabled = set()
     source_queries = defaultdict(int)
     source_failures = {}
@@ -103,6 +128,8 @@ def discover(http, index, directory, today, limit, api_key, report=None):
     screened = {}
     outcomes = defaultdict(set)
     totals = defaultdict(int)
+    literature = []
+    archive = {}
     windows = (today - RECENT_WINDOWS[0], today - RECENT_WINDOWS[1], discovery_start(today))
     for tier, start in enumerate(windows):
         keys = {key for key, (_, paper) in screened.items() if paper is not None}
@@ -125,19 +152,16 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                 candidates[key] = merge_candidate(candidates.get(key), candidate)
         LOGGER.info("Tier %d: %d distinct discovery candidates", tier + 1, len(keys))
         ranked = sorted(keys, key=lambda key: (
-            candidates[key].preferred_source(), candidates[key].citations or 0,
-            bool(candidates[key].abstract), key,
+            candidates[key].preferred_source(), economics_relevant(candidates[key].title, candidates[key].abstract),
+            len(topics_for(candidates[key].title, '')), candidates[key].citations or 0, key,
         ), reverse=True)
         shortlist = []
-        verification_attempts = 0
         for key in ranked:
             if key in outcomes["considered_for_download"]:
                 continue
             candidate = candidates[key]
             previous, paper = screened.get(key, (None, None))
             if previous != candidate:
-                if verification_attempts >= 50:
-                    continue
                 for metric in ("network_blocked", "academic_rejections", "relevance_passed", "verified"):
                     outcomes[metric].discard(key)
                 blocked_reasons.pop(key, None)
@@ -147,7 +171,6 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                         outcomes["academic_rejections"].add(key)
                         continue
                     outcomes["relevance_passed"].add(key)
-                verification_attempts += 1
                 try:
                     paper = verify(http, candidate)
                 except NetworkError as error:
@@ -185,15 +208,26 @@ def discover(http, index, directory, today, limit, api_key, report=None):
             -value[2], value[1].kind == "journal_article", value[1].reputable_source(),
             value[1].publication_date, len(topics_for(value[1].title, value[1].abstract)),
         ), reverse=True)
-        for key, paper, _ in shortlist:
-            status = acquire(http, index, directory, paper, today)
+        for key, paper, rank in shortlist:
             outcomes["considered_for_download"].add(key)
+            if existing := index.duplicate(paper, include_pending=True):
+                LOGGER.info("Already indexed %s matches %s", key, existing)
+                outcomes["duplicates"].add(key)
+                continue
+            reason = selection_reason(paper, rank)
+            status = acquire(http, index, directory, paper, today, reason=reason)
+            entry = index.entries[paper_key(paper)]
+            literature.append(entry)
+            outcomes["accepted"].add(key)
             if status in {"downloaded", "duplicate_content"}:
                 outcomes["pdf_downloads"].add(key)
             if status in {"duplicate", "duplicate_content"}:
                 outcomes["duplicates"].add(key)
-            if status == "downloaded":
-                outcomes["accepted"].add(key)
+            if status in {"downloaded", "duplicate_content"}:
+                filename = entry["sha256"] + ".pdf"
+                archive.setdefault(entry["sha256"], {"doi": paper.doi, "title": paper.title, "filename": filename,
+                                "sha256": entry["sha256"], "bytes": (directory / filename).stat().st_size,
+                                "source_url": entry["pdf_url"]})
             if status in {"network_blocked", "not_available", "download_failed"}:
                 outcomes[status].add(key)
                 if status == "network_blocked":
@@ -221,6 +255,8 @@ def discover(http, index, directory, today, limit, api_key, report=None):
     if report is not None:
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if results_dir is not None or report is not None:
+        write_results(results_dir or report.parent, literature, list(archive.values()))
     LOGGER.info("Discover summary: %s", json.dumps(summary, sort_keys=True))
     return 0 if totals["successful_queries"] else 1
 
@@ -231,6 +267,7 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, choices=range(1, 4), default=3)
     parser.add_argument("--index", type=Path, default=Path("research-data/index.json"))
     parser.add_argument("--pdf-dir", type=Path, default=Path("research-data/pdf"))
+    parser.add_argument("--results-dir", type=Path, help="Write separate literature and PDF manifests")
     parser.add_argument("--report", type=Path, help="Write Discover counts as JSON")
     parser.add_argument("--allow-host", action="append", default=[], help="Additional approved publisher host")
     args = parser.parse_args(argv)
@@ -251,7 +288,8 @@ def main(argv=None):
             result = acquire(http, index, args.pdf_dir, paper, today)
             return 0 if result in {"downloaded", "duplicate", "duplicate_content"} else 1
         return discover(http, index, args.pdf_dir, today, args.limit,
-                        os.getenv("OPENALEX_API_KEY", ""), args.report)
+                        os.getenv("OPENALEX_API_KEY", ""), args.report,
+                        args.results_dir or (args.report.parent if args.report else args.index.parent))
     except (SourceError, OSError, KeyError, TypeError, ValueError) as error:
         if isinstance(error, NetworkError):
             LOGGER.error("Network unavailable: %s", error)
