@@ -53,6 +53,26 @@ Discover 对查询返回的相关候选完成核验后，最多收录 3 篇。�
 - `downloaded-pdf-archive.json` 是本次成功下载并验证的文件清单，包含 SHA-256、字节数和来源。每个 SHA-256 只列一次，同次下载的 PDF 位于 `pdf/`。两份清单在本地默认写入索引目录，在 Actions 中随 `research-results` 提供。没有结果时也会输出空清单。已收录论文通过 DOI 等标识去重。可用 `--doi` 重试已知 DOI 的待下载论文。
 - PDF 优先尝试出版方直链和 NBER、CEPR、IZA 等官方版本，然后尝试 OpenAlex 标为开放获取、指向获准学术存储库的版本。跨站备用来源仍需核对 PDF 标题与作者、校验文件完整性与 SHA-256。来源受限、没有合法直链或验证失败时，留下原文链接与待下载原因。
 
+## 学术收录与下载分离后的真实验证（2026 年 11 月 30 日）
+
+19 项离线测试通过。GitHub Actions 真实 Discover 在临时分支运行，检查两份清单、临时索引中的收录状态和 Acemoglu 原记录的文件哈希。生产 `research-index` 未写回。[Actions 验证运行](https://github.com/YIYINGLI2026/AGI-Economics-Automation/actions/runs/46412974266)
+
+| 结果 | 数量 |
+| --- | ---: |
+| 成功查询 | 31 |
+| 总候选／唯一候选 | 240／231 |
+| 元数据核验成功 | 103 |
+| 未评估 | 0 |
+| 学术清单 | 2 |
+| 下载并通过校验的 PDF | 0 |
+
+两篇均发布于最近 7 天，状态为 `Accepted`、`Verified`、`Pending Download` 和 `Pending Integration`。没有第三篇同时满足收录条件。
+
+1. **Financial Fundamentals and Stock Prices of Chinese AI-Related Firms**，Jiake Li、Ke Wen、Lingfeng Deng，*The Singapore Economic Review*，2026 年 11 月 30 日。研究 AI 相关企业的财务基本面和股价，可用于理解 AI 企业的资本市场定价。[官方原文](https://www.worldscientific.com/doi/10.1142/S0217590826400217)
+2. **Algorithmic peripheries and local economic development in Europe: AI command networks, policy grammar and dependent inclusion**，Stefan Raychev，*Local Economy*，2026 年 11 月 29 日。研究 AI 网络、政策与欧洲地方经济发展，可用于讨论技术扩散与经济机构。[官方原文](https://journals.sagepub.com/doi/10.1177/02690942261513715)
+
+该次 OpenAlex 返回 429，CEPR 列表返回 403，IZA 列表地址返回 404。真实 PDF 归档清单为空。开放存储库备用下载及文件校验已用离线测试覆盖。
+
 ## 旧版基线（2026 年 11 月 30 日）
 
 使用独立验证分支在 GitHub 托管运行器执行 Discover。运行读取生产索引，跳过写回步骤。离线测试 16 项通过，工作流静态检查通过。
