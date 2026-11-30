@@ -95,6 +95,9 @@ def discovery_queries(http, start, today, tier, api_key):
 
 def discover(http, index, directory, today, limit, api_key, report=None):
     disabled = set()
+    source_queries = defaultdict(int)
+    source_failures = {}
+    blocked_reasons = {}
     candidates = {}
     screened = {}
     outcomes = defaultdict(set)
@@ -109,9 +112,11 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                 batch = search()
             except (SourceError, KeyError, TypeError, ValueError) as error:
                 LOGGER.warning("%s discovery unavailable: %s", name, error)
+                source_failures[name] = str(error) if isinstance(error, NetworkError) else type(error).__name__
                 disabled.add(name)
                 continue
             totals["successful_queries"] += 1
+            source_queries[name] += 1
             totals["total_candidates"] += len(batch)
             for candidate in batch:
                 key = candidate.key
@@ -134,6 +139,7 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                     continue
                 for metric in ("network_blocked", "academic_rejections", "relevance_passed", "verified"):
                     outcomes[metric].discard(key)
+                blocked_reasons.pop(key, None)
                 screened[key] = candidate, None
                 if candidate.title and candidate.abstract:
                     if not economics_relevant(candidate.title, candidate.abstract):
@@ -145,6 +151,7 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                     paper = verify(http, candidate)
                 except NetworkError as error:
                     outcomes["network_blocked"].add(key)
+                    blocked_reasons[key] = str(error)
                     LOGGER.info("Candidate access blocked (%s): %s", key, error)
                     continue
                 except (SourceError, KeyError, ValueError, TypeError) as error:
@@ -154,7 +161,11 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                 outcomes["verified"].add(key)
                 if not economics_relevant(paper.title, paper.abstract):
                     outcomes["relevance_passed"].discard(key)
-                    outcomes["academic_rejections"].add(key)
+                    if paper.access_issue and not paper.abstract:
+                        outcomes["network_blocked"].add(key)
+                        blocked_reasons[key] = paper.access_issue
+                    else:
+                        outcomes["academic_rejections"].add(key)
                     continue
                 outcomes["relevance_passed"].add(key)
                 screened[key] = candidate, paper
@@ -162,7 +173,11 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                 continue
             rank = paper.rank(today)
             if rank is None:
-                outcomes["academic_rejections"].add(key)
+                if paper.access_issue and not paper.abstract:
+                    outcomes["network_blocked"].add(key)
+                    blocked_reasons[key] = paper.access_issue
+                else:
+                    outcomes["academic_rejections"].add(key)
             elif rank <= tier:
                 shortlist.append((key, paper, rank))
         shortlist.sort(key=lambda value: (
@@ -180,10 +195,15 @@ def discover(http, index, directory, today, limit, api_key, report=None):
                 outcomes["accepted"].add(key)
             if status in {"network_blocked", "not_available", "download_failed"}:
                 outcomes[status].add(key)
+                if status == "network_blocked":
+                    blocked_reasons[key] = paper.access_issue or "PDF request blocked"
             if len(outcomes["accepted"]) >= limit:
                 break
         if len(outcomes["accepted"]) >= limit:
             break
+    restrictions = defaultdict(int)
+    for reason in blocked_reasons.values():
+        restrictions[reason] += 1
     summary = {
         "successful_queries": totals["successful_queries"],
         "total_candidates": totals["total_candidates"],
@@ -193,6 +213,9 @@ def discover(http, index, directory, today, limit, api_key, report=None):
             "pdf_downloads", "duplicates", "accepted", "not_available", "download_failed",
         )},
         "not_evaluated": len(candidates) - len(screened),
+        "queries_by_source": dict(source_queries),
+        "source_failures": source_failures,
+        "access_reasons": dict(restrictions),
     }
     if report is not None:
         report.parent.mkdir(parents=True, exist_ok=True)

@@ -223,7 +223,6 @@ def openalex_search(http, topic, start, end, api_key, *, important=False):
         "search": topic,
         "filter": f"from_publication_date:{start},to_publication_date:{end}",
         "per-page": 8,
-        "select": "doi,cited_by_count,primary_location,locations,display_name,abstract_inverted_index",
     }
     if api_key:
         params["api_key"] = api_key
