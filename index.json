@@ -1,0 +1,34 @@
+{
+  "papers": {
+    "doi:10.3386/w32487": {
+      "authors": [
+        "Daron Acemoglu"
+      ],
+      "citations": 0,
+      "doi": "10.3386/w32487",
+      "download_status": "downloaded",
+      "evidence": [
+        "https://api.crossref.org/works/10.3386/w32487",
+        "https://www.nber.org/papers/w32487"
+      ],
+      "journal": "",
+      "kind": "working_paper",
+      "notebooklm_import_status": "Pending Integration",
+      "official_url": "https://www.nber.org/papers/w32487",
+      "pdf_bytes": 819848,
+      "pdf_url": "https://www.nber.org/system/files/working_papers/w32487/w32487.pdf",
+      "publication_date": "2024-05",
+      "publisher_id": "NBER:w32487",
+      "related_dois": [],
+      "related_records": [],
+      "research_topics": [
+        "AGI, AI and Agentic AI Economics",
+        "Economic Growth and Productivity"
+      ],
+      "retrieval_date": "2026-11-30",
+      "sha256": "ffb04f119539228da2db0699530425e56e815c890b6ebe7b5c932675e2eebdb0",
+      "title": "The Simple Macroeconomics of AI"
+    }
+  },
+  "schema_version": 1
+}
