@@ -1,0 +1,33 @@
+name: Verify Acemoglu archive handoff
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install PDF validator
+        run: python -m pip install -r requirements.txt
+      - name: Retrieve and verify indexed original
+        shell: bash
+        run: |
+          git fetch --no-tags origin refs/heads/research-index
+          git show FETCH_HEAD:index.json > "$RUNNER_TEMP/archive-index.json"
+          python -m research.handoff --index "$RUNNER_TEMP/archive-index.json" \
+            --doi 10.3386/w32487 --fetch --output "$RUNNER_TEMP/archive-handoff"
+      - name: Attach archive manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: acemoglu-archive-manifest
+          path: ${{ runner.temp }}/archive-handoff/archive-manifest.json
+          if-no-files-found: error
+          retention-days: 30

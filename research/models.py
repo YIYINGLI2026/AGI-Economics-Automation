@@ -22,6 +22,16 @@ AI = r"artificial intelligence|\bai\b|\bagi\b|\baai\b|large language model|agent
 OPINION = r"^(editorial|foreword|commentary|comment on|book review|letter to the editor|news|speech|remarks|policy commentary|keynote)\b"
 RESEARCH = r"\b(model\w*|estimat\w*|evidence|experiment\w*|theor\w*|data|survey\w*|empiric\w*|analy[sz]\w*)\b"
 TECHNICAL = r"\b(clinical|patient|cancer|diagnos\w*|imaging|segmentation|detection|microgrid|robot navigation|benchmark\w*|fault prediction)\b"
+AI_TERM = f"(?:{AI})"
+CORE_OUTCOME = (
+    r"(?:macroeconom\w*|general equilibrium|economic growth|labou?r|wages?|employment|job losses|"
+    r"working hours|productivity|production functions?|aggregate output|factor demand|"
+    r"income distribution|inequality|wealth distribution|capital share|capital ownership|"
+    r"redistribution|taxation|public finance|welfare|economic institutions?|property rights|competition policy)"
+)
+EFFECT = r"(?:effects?|impacts?|affect\w*|chang\w*|shap\w*|increas\w*|reduc\w*|displac\w*|complement\w*)"
+METHOD_USE = rf"\b(?:using|via|with the help of|estimated by|based on)\s+(?:an?\s+)?{AI_TERM}"
+ECON_CONTEXT = r"\b(econom\w*|financ\w*|stock prices?|capital market|firm\w*|market\w*)\b"
 ECON_JOURNALS = {
     "american economic review", "the american economic review", "aer insights",
     "the quarterly journal of economics", "quarterly journal of economics",
@@ -88,6 +98,36 @@ def economics_relevant(title: str, abstract: str) -> bool:
     return True
 
 
+def relevance_grade(title: str, abstract: str) -> str:
+    heading = canonical(title)
+    body = canonical(abstract)
+    combined = f"{heading} {body}"
+    if re.search(OPINION, heading) or not re.search(AI, combined):
+        return "C"
+    if re.search(TECHNICAL, heading) and not economics_relevant(title, abstract):
+        return "C"
+    if not (economics_relevant(title, abstract) or re.search(ECON_CONTEXT, combined)):
+        return "C"
+
+    direct_title = (
+        rf"\b{CORE_OUTCOME}\s+(?:of|under|from|and)\s+(?:generative\s+)?{AI_TERM}"
+        rf"|\b{AI_TERM}(?:\s+(?:adoption|exposure|deployment))?\s+and\s+{CORE_OUTCOME}\b"
+    )
+    if not re.search(METHOD_USE, heading) and re.search(direct_title, heading):
+        return "A"
+
+    direct_effect = (
+        rf"\b{AI_TERM}\b.{{0,90}}\b{EFFECT}\b.{{0,85}}\b{CORE_OUTCOME}\b"
+        rf"|\b{EFFECT}\s+(?:of|from)\s+.{{0,45}}{AI_TERM}\b.{{0,85}}\b{CORE_OUTCOME}\b"
+        rf"|\b{CORE_OUTCOME}\b.{{0,55}}\b(?:due to|as a result of|in response to)\s+.{{0,35}}{AI_TERM}\b"
+    )
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n", f"{title}\n{abstract}"):
+        clause = canonical(sentence)
+        if not re.search(METHOD_USE, clause) and re.search(direct_effect, clause):
+            return "A"
+    return "B"
+
+
 @dataclass
 class Paper:
     title: str
@@ -122,7 +162,8 @@ class Paper:
     def rank(self, today: date) -> int | None:
         if self.kind not in {"journal_article", "working_paper", "preprint"}:
             return None
-        if not self.research_eligible() or not self.reputable_source():
+        if (not self.research_eligible() or not self.reputable_source()
+                or relevance_grade(self.title, self.abstract) != "A"):
             return None
         try:
             parts = self.publication_date.split("-")
@@ -144,6 +185,7 @@ class Paper:
         del entry["access_issue"]
         del entry["pdf_options"]
         entry["research_topics"] = topics_for(self.title, self.abstract)
+        entry["academic_relevance_grade"] = relevance_grade(self.title, self.abstract)
         entry["retrieval_date"] = retrieval_date.isoformat()
         return entry
 

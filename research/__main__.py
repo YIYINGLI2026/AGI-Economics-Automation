@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .archive import Index, download, paper_key
-from .models import RECENT_WINDOWS, discovery_start, economics_relevant, normalize_doi, topics_for
+from .models import RECENT_WINDOWS, discovery_start, economics_relevant, normalize_doi, relevance_grade, topics_for
 from .sources import (
     Candidate, NetworkError, PublicHTTP, SERIES_LISTS, SourceError, is_landing, series_identity,
     crossref_search, openalex_search, publisher_list, verify,
@@ -73,7 +73,7 @@ def selection_reason(paper, rank):
     topics = "、".join(topics_for(paper.title, paper.abstract)[:3])
     venue = paper.journal or paper.series or paper.kind
     research_types = {"journal_article": "期刊研究", "working_paper": "工作论文", "preprint": "预印本"}
-    return f"{recency} · {research_types[paper.kind]}（{venue}）· 研究主题：{topics}"
+    return f"A级直接影响研究 · {recency} · {research_types[paper.kind]}（{venue}）· 研究主题：{topics}"
 
 
 def write_results(directory, literature, archive):
@@ -127,6 +127,7 @@ def discover(http, index, directory, today, limit, api_key, report=None, results
     candidates = {}
     screened = {}
     outcomes = defaultdict(set)
+    grades = {}
     totals = defaultdict(int)
     literature = []
     archive = {}
@@ -165,6 +166,7 @@ def discover(http, index, directory, today, limit, api_key, report=None, results
                 for metric in ("network_blocked", "academic_rejections", "relevance_passed", "verified"):
                     outcomes[metric].discard(key)
                 blocked_reasons.pop(key, None)
+                grades.pop(key, None)
                 screened[key] = candidate, None
                 if candidate.title and candidate.abstract:
                     if not economics_relevant(candidate.title, candidate.abstract):
@@ -183,6 +185,7 @@ def discover(http, index, directory, today, limit, api_key, report=None, results
                     LOGGER.info("Candidate metadata rejected (%s): %s", key, error)
                     continue
                 outcomes["verified"].add(key)
+                grades[key] = relevance_grade(paper.title, paper.abstract)
                 if not economics_relevant(paper.title, paper.abstract):
                     outcomes["relevance_passed"].discard(key)
                     if paper.access_issue and not paper.abstract:
@@ -248,6 +251,7 @@ def discover(http, index, directory, today, limit, api_key, report=None, results
             "pdf_downloads", "duplicates", "accepted", "not_available", "download_failed",
         )},
         "not_evaluated": len(candidates) - len(screened),
+        "verified_relevance_grades": {grade: sum(value == grade for value in grades.values()) for grade in "ABC"},
         "queries_by_source": dict(source_queries),
         "source_failures": source_failures,
         "access_reasons": dict(restrictions),
