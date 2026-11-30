@@ -41,6 +41,25 @@ python -m research --limit 3
 
 `total_candidates` 累计本次实际查询返回的候选条目，包含不同查询和时间层中的重复出现。其余候选计数按唯一标识统计。主要字段依次为 `unique_candidates`、`relevance_passed`、`verified`、`academic_rejections`、`network_blocked`、`pdf_downloads`、`duplicates` 和 `accepted`。缺少获准 PDF 链接、PDF 校验失败及因运行上限未评估的候选分别列出。通过元数据核验的候选仍可能因日期、原创性或下载失败落选。哈希重复可计为下载成功和重复，只有新归档合格论文计为最终入选。
 
+`queries_by_source` 列出各来源成功的查询次数，`source_failures` 记录连接器停止前的原因，`access_reasons` 汇总候选级的访问障碍。Crossref 搜索结果已包含的 DOI 注册元数据直接用于核验，减少按 DOI 重复查询。Crossref 请求间隔至少约 0.5 秒。遇到 429 时，短暂等待后最多重试一次，等待时间过长则保留为访问障碍。
+
 新记录将未知引文数保存为 JSON `null`，来源明确返回的零引用保存为 `0`。工作论文系列使用独立的 `series` 字段，期刊名使用 `journal`。旧索引条目直接读取，历史值不推断或自动迁移。
+
+## 2026 年 11 月 30 日真实验证
+
+使用独立验证分支在 GitHub 托管运行器执行 Discover。运行读取生产索引，跳过写回步骤。离线测试 16 项通过，工作流静态检查通过。
+
+| 指标 | 最终实测 |
+| --- | ---: |
+| 成功查询 | 61（Crossref 31，OpenAlex 30） |
+| 总候选／唯一候选 | 475／391 |
+| 通过经济学相关性筛选 | 112 |
+| 完成元数据核验 | 93 |
+| 学术原因拒绝 | 250 |
+| 访问受阻 | 63 |
+| 成功下载／重复／最终入选 | 0／0／0 |
+| 没有获准 PDF 链接／未评估 | 3／75 |
+
+上一次验证仅完成 13 次 Crossref 查询，429 影响后续 60 个候选。重用注册元数据并限制请求频率后，最终验证完成 31 次 Crossref 查询。CEPR 列表仍返回 403，当前 IZA 列表地址返回 404，另有 9 个候选的 PDF 请求受阻。运行成功表示查询、筛选和报告流程结束。最终没有新论文通过完整的下载验收。远端索引及 Acemoglu 记录未被验证流程改写。[最终 GitHub Actions 运行](https://github.com/YIYINGLI2026/AGI-Economics-Automation/actions/runs/46408744811) · [出现 Crossref 429 的验证运行](https://github.com/YIYINGLI2026/AGI-Economics-Automation/actions/runs/46408353238)
 
 离线测试使用构造的 NBER 元数据、发布页和 PDF 固定样本，验证整条代码路径、持久去重和失败处理。固定样本中的日期和 PDF 指纹仅用于测试。真实版面和元数据由在线命令验证。
