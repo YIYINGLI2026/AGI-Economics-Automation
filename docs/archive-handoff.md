@@ -1,5 +1,7 @@
 # 个人 Drive 永久归档与 NotebookLM 交接
 
+**更新**：Google 已发布支持个人 Google 账号的 Gemini Notebook API Public Preview。以下内容为早期评估。当前官方接口与单篇授权流程见[个人版 Gemini Notebook API 验收](gemini-notebook-api.md)。
+
 目标是验证 NBER Working Paper 32487 从已校验 PDF 到私有 Drive，再进入 **AGI/AAI Economics Research Library**。首次只处理这一篇。每个环节分别记录实际验收结果。
 
 ## 学术相关性分级

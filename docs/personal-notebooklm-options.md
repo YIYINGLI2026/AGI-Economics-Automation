@@ -1,5 +1,7 @@
 # 个人版 NotebookLM 云端导入评估
 
+**更新**：Google 已发布支持个人 Google 账号的 Gemini Notebook API Public Preview。以下内容为早期评估。当前官方接口与单篇授权流程见[个人版 Gemini Notebook API 验收](gemini-notebook-api.md)。
+
 核验日期为 2026 年 11 月 30 日。目标笔记本为 **AGI/AAI Economics Research Library**，使用个人版 Google NotebookLM。
 
 ## 官方接口与 Google Drive

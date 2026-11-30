@@ -3,3 +3,5 @@ __pycache__/
 research-data/
 .env
 .env.*
+client_secret*.json
+application_default_credentials.json
