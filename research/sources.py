@@ -462,7 +462,9 @@ def verify(http, candidate):
     doi = candidate.doi
     known_url, known_pdf = CASES.get(doi, ("", ""))
     if not known_url and re.fullmatch(r"10\.3386/w\d+", doi):
-        known_url = f"https://www.nber.org/papers/{doi.split('/', 1)[1]}"
+        identifier = doi.split("/", 1)[1]
+        known_url = f"https://www.nber.org/papers/{identifier}"
+        known_pdf = f"https://www.nber.org/system/files/working_papers/{identifier}/{identifier}.pdf"
     paper, pdfs, problems = None, [], []
     if doi:
         try:
@@ -526,9 +528,9 @@ def verify(http, candidate):
     for link in (known_pdf, *pdfs, *candidate.pdf_urls):
         target = urljoin(paper.official_url, link) if link else ""
         host = urlsplit(target).hostname or ""
-        # OpenAlex locations are DOI-bound and explicitly flagged as OA by the adapter.
+        # A repository link comes from verified publisher metadata or OpenAlex's OA locations.
         if target and (host in approved or (
-            link in candidate.pdf_urls and host.removeprefix("www.") in OPEN_REPOSITORIES
+            host.removeprefix("www.") in OPEN_REPOSITORIES
         )):
             try:
                 check_url(target, http.hosts)

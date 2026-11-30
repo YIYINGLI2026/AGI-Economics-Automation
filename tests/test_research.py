@@ -361,6 +361,9 @@ class ResearchTests(unittest.TestCase):
         paper = verify(self.http, Candidate(DOI))
         commentary = replace(paper, title="Speech: AI and Economic Growth", publication_date="2026-11-29")
         self.assertIsNone(commentary.rank(TODAY))
+        unverified_venue = replace(paper, kind="journal_article", journal="Unlisted Generic Journal",
+                                   publisher_id="", publication_date="2026-11-29")
+        self.assertIsNone(unverified_venue.rank(TODAY))
 
     def test_crossref_rate_limit_retries_after_short_wait(self):
         url = "https://api.crossref.org/works/" + DOI

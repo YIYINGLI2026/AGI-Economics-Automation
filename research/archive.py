@@ -73,6 +73,8 @@ class Index:
         key = paper_key(paper)
         previous = self.entries.get(key, {})
         record = paper.index_entry(date)
+        if record["citations"] is None and previous.get("citations") is not None:
+            record["citations"] = previous["citations"]
         record.update(download_status=status, **fields)
         record["academic_screening_status"] = "Accepted" if (
             fields.get("selection_reason") or previous.get("academic_screening_status") == "Accepted"

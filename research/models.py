@@ -33,6 +33,7 @@ ECON_JOURNALS = {
     "the economic journal", "economics letters", "economic modelling", "research policy",
     "journal of economic dynamics and control", "international tax and public finance",
     "journal of applied econometrics", "applied economics",
+    "the singapore economic review", "singapore economic review", "local economy",
 }
 
 
@@ -121,7 +122,7 @@ class Paper:
     def rank(self, today: date) -> int | None:
         if self.kind not in {"journal_article", "working_paper", "preprint"}:
             return None
-        if not self.research_eligible():
+        if not self.research_eligible() or not self.reputable_source():
             return None
         try:
             parts = self.publication_date.split("-")
@@ -133,9 +134,7 @@ class Paper:
             return 0
         if 0 <= age <= 30:
             return 1
-        if discovery_start(today) <= earliest <= today and (
-            self.reputable_source() or (self.citations is not None and self.citations >= 20)
-        ):
+        if discovery_start(today) <= earliest <= today:
             return 2
         return None
 

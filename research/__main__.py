@@ -205,7 +205,7 @@ def discover(http, index, directory, today, limit, api_key, report=None, results
             elif rank <= tier:
                 shortlist.append((key, paper, rank))
         shortlist.sort(key=lambda value: (
-            -value[2], value[1].kind == "journal_article", value[1].reputable_source(),
+            -value[2], value[1].reputable_source(), value[1].kind == "journal_article",
             value[1].publication_date, len(topics_for(value[1].title, value[1].abstract)),
         ), reverse=True)
         for key, paper, rank in shortlist:
